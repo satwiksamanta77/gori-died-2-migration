@@ -24,7 +24,8 @@ from connectivity_test import emit, scrub  # noqa: E402
 BACKUP_TOPIC_ID = 4119
 DOUBT_TOPIC_ROOT = 93448
 CONFIRMS = {"backup-edit-test": "BACKUP-EDIT-TEST",
-            "doubt-skip": "DOUBT-SKIP"}
+            "doubt-skip": "DOUBT-SKIP",
+            "cursor-restore": "CURSOR-RESTORE"}
 
 
 async def run_backup_edit_test(env):
@@ -203,6 +204,59 @@ def run_doubt_skip(env, target):
     return r
 
 
+def run_cursor_restore(env):
+    """Restore Up police 60985 cursor to max settled (61373) after
+    the slice-manifest clamp rewind to 0 (2026-12-23). CAS, epoch
+    asserted, meta-audited, refuses while claimed or if any row in
+    the topic is unsettled."""
+    r = {"pass": False, "topic_root": 60985, "writes": 0}
+    try:
+        epoch_rows, _ = _turso(
+            env, "SELECT value FROM meta WHERE key='epoch'")
+        epoch = epoch_rows[0]["value"] if epoch_rows else None
+        if epoch != env.get("EXPECTED_DB_EPOCH"):
+            raise RuntimeError("epoch mismatch, refusing")
+        rows, _ = _turso(
+            env, "SELECT cursor, claimed_by FROM topics "
+                 "WHERE old_root=60985")
+        cur = int(rows[0]["cursor"] or 0)
+        r["current_cursor"] = cur
+        if rows[0]["claimed_by"]:
+            raise RuntimeError("topic claimed, refusing")
+        agg, _ = _turso(
+            env, "SELECT MAX(old_msg_id) AS mx, "
+                 "SUM(CASE WHEN status NOT IN "
+                 "('done','dead','skipped') THEN 1 ELSE 0 END) AS open_n "
+                 "FROM uploads WHERE topic_root=60985")
+        target = int(agg[0]["mx"])
+        r["target_cursor"] = target
+        r["unsettled"] = int(agg[0]["open_n"] or 0)
+        if r["unsettled"]:
+            raise RuntimeError("unsettled rows remain, refusing")
+        if cur == target:
+            r["pass"] = True
+            r["note"] = "already at target, no write"
+            emit(env, event="cursor_restore", **r)
+            return r
+        _, affected = _turso(
+            env, "UPDATE topics SET cursor=? WHERE old_root=60985 "
+                 "AND COALESCE(cursor,0)=? AND claimed_by IS NULL",
+            (target, cur))
+        if affected != 1:
+            raise RuntimeError(f"CAS affected {affected}, refusing")
+        r["writes"] = 1
+        key = f"lane_a_cursor_restore_60985_{int(time.time())}"
+        _turso(env, "INSERT INTO meta(key, value) VALUES(?, ?)",
+               (key, json.dumps({"topic_root": 60985, "from": cur,
+                                  "to": target, "epoch": epoch})))
+        r["audit_key"] = key
+        r["pass"] = True
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
+    emit(env, event="cursor_restore", **r)
+    return r
+
+
 def main(argv=None, environ=None) -> int:
     env = os.environ if environ is None else environ
     p = argparse.ArgumentParser()
@@ -227,7 +281,9 @@ def main(argv=None, environ=None) -> int:
     need = {"backup-edit-test": ("TELEGRAM_SESSION", "TELEGRAM_API_ID",
                                  "TELEGRAM_API_HASH", "NEW_CHAT_ID"),
             "doubt-skip": ("TURSO_URL", "TURSO_DB_TOKEN",
-                           "EXPECTED_DB_EPOCH")}[a.mode]
+                           "EXPECTED_DB_EPOCH"),
+            "cursor-restore": ("TURSO_URL", "TURSO_DB_TOKEN",
+                               "EXPECTED_DB_EPOCH")}[a.mode]
     missing = [k for k in need if not env.get(k)]
     if missing:
         print(json.dumps({"event": "config_error",
@@ -235,6 +291,8 @@ def main(argv=None, environ=None) -> int:
         return 4
     if a.mode == "backup-edit-test":
         r = asyncio.run(run_backup_edit_test(env))
+    elif a.mode == "cursor-restore":
+        r = run_cursor_restore(env)
     else:
         r = run_doubt_skip(env, a.set_skip)
     return 0 if r["pass"] else 2

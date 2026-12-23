@@ -1209,6 +1209,16 @@ class TursoLedger:
                 "SELECT COALESCE(MAX(old_msg_id), 0) AS p "
                 "FROM source_manifest WHERE topic_root=? AND old_msg_id < ?",
                 (topic_root, head)).one()["p"]
+        # Lane A: manifest is slice-only; settled uploads before the
+        # hole are also prefix (middle-hole topic cursor 61373 was
+        # rewound to 0 by a 61252-only manifest slice).
+        if head is not None:
+            settled = s.execute(
+                "SELECT COALESCE(MAX(old_msg_id), 0) AS p FROM uploads "
+                "WHERE topic_root=? AND old_msg_id < ? "
+                "AND status IN ('done', 'dead', 'skipped')",
+                (topic_root, head)).one()["p"]
+            prefix = max(prefix, settled)
         s.execute(
             "UPDATE topics SET cursor=MIN(COALESCE(cursor, 0), ?) "
             "WHERE old_root=?", (prefix, topic_root), idempotent=True)

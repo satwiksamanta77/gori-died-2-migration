@@ -547,6 +547,13 @@ class Ledger:
                 "SELECT COALESCE(MAX(old_msg_id),0) FROM source_manifest "
                 "WHERE topic_root=? AND old_msg_id<?",
                 (topic_root, head)).fetchone()[0]
+        if head is not None:
+            settled = self.db.execute(
+                "SELECT COALESCE(MAX(old_msg_id),0) FROM uploads "
+                "WHERE topic_root=? AND old_msg_id<? "
+                "AND status IN ('done','dead','skipped')",
+                (topic_root, head)).fetchone()[0]
+            prefix = max(prefix, settled)
         self.db.execute(
             "UPDATE topics SET cursor=MIN(cursor, ?) WHERE topic_root=?",
             (prefix, topic_root))
