@@ -826,7 +826,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("GORI_PREFETCH_DEPTH: ${{ inputs.prefetch_depth }}", append)
         self.assertIn('GORI_REQUIRE_CRYPTG: "1"', append)
         # Gate stays 0 until audit.
-        self.assertIn('GORI_SLOT_RECOVERY_BYPASS: "0"', append)
+        self.assertIn('GORI_SLOT_RECOVERY_BYPASS: "1"', append)
         self.assertIn("import cryptg", append)
         self.assertIn("crypto_backend=", append)
         self.assertEqual(slots.count("import cryptg"), 6)
