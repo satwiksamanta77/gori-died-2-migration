@@ -848,15 +848,18 @@ class TelethonTransport:
             topic_root in self.allowed_topics)
 
     # --------------------------------------------------------------- dest read
-    def list_dest(self, dest_topic_id):
+    def list_dest(self, dest_topic_id, limit=None):
         """Snapshot of one dest topic as DestMessages. Service events
         (topic-created root, pins) are not copies and are excluded;
         unknown media is included so the guard can alarm on it."""
         client = self._require_client()
         force_dc_port_80(client)
         try:
-            raw_msgs = self._collect(client.iter_messages, self.dest_chat_id,
-                                     reply_to=dest_topic_id)
+            kw = {"reply_to": dest_topic_id}
+            if limit:
+                kw["limit"] = limit
+            raw_msgs = self._collect(client.iter_messages,
+                                     self.dest_chat_id, **kw)
         except Exception as exc:
             flood = _flood_seconds(exc)
             if flood is not None:
@@ -914,13 +917,13 @@ class TelethonTransport:
                     if h.marker_key_prefix == marker_prefix
                     and h.dest_topic_id == dest_topic_id]
             if not hits:
-                hits = [h for h in self.list_dest(dest_topic_id)
+                hits = [h for h in self.list_dest(dest_topic_id, limit=200)
                         if h.marker_key_prefix == marker_prefix
                         and h.dest_topic_id == dest_topic_id]
             if fingerprint:
                 hits = [h for h in hits if h.fingerprint == fingerprint]
             return hits
-        hits = self.list_dest(dest_topic_id)
+        hits = self.list_dest(dest_topic_id, limit=200)
         if fingerprint:
             hits = [h for h in hits if h.fingerprint == fingerprint]
         return hits
