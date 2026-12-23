@@ -40,8 +40,9 @@ class TestB5DoorsRetired(unittest.TestCase):
         names = sorted(p.name for p in
                        (DEPLOY / ".github/workflows").glob("*.yml"))
         # verify-dest.yml: read-only dest tail, shard2, no send door.
-        self.assertEqual(names, ["connectivity-test.yml", "migrate.yml",
-                                 "pilot.yml", "verify-dest.yml"])
+        self.assertEqual(names, ["connectivity-test.yml", "lane-a.yml",
+                                 "migrate.yml", "pilot.yml",
+                                 "verify-dest.yml"])
         vd = (DEPLOY / ".github/workflows/verify-dest.yml").read_text()
         self.assertIn("--mode dest-topic", vd)
         self.assertNotIn("dry_run", vd)
@@ -212,6 +213,50 @@ class TestDiagProbeReadOnly(unittest.TestCase):
         self.assertIn("DIAG-64503-S2", vd)
         self.assertIn("--mode diag-probe --shard 0", vd)
         self.assertIn("--mode diag-probe --shard 2", vd)
+
+
+class TestLaneAPlaceholder(unittest.TestCase):
+    """Lane A: forced placeholder + lane-a workflow guards."""
+
+    def test_lane_a_workflow_hard_coded(self):
+        y = read(".github/workflows/lane-a.yml")
+        for needle in ("BACKUP-EDIT-TEST", "PLACEHOLDER-64503",
+                       "APPEND-UP-POLICE", "APPEND-DOUBT",
+                       "--placeholder-head 64503", "--topic 61731",
+                       "--topic 60985", "--topic 93448",
+                       "TELEGRAM_SESSION_0", "TELEGRAM_SESSION_2",
+                       "doubt-skip --set 0", "doubt-skip --set 1"):
+            self.assertIn(needle, y)
+        # Dry-run gets no secrets.
+        for ln in y.splitlines():
+            if "secrets." in ln:
+                self.assertIn("dry_run == false", ln, ln)
+
+    def test_placeholder_head_validation(self):
+        from gori_deploy import cli as _cli
+        args = _cli.build_parser().parse_args(
+            ["--shard", "0", "--topic", "61731", "--pilot", "1",
+             "--placeholder-head", "64503", "--dry-run"])
+        self.assertEqual(_cli.validate_args(args), "")
+        bad = _cli.build_parser().parse_args(
+            ["--placeholder-head", "64503", "--dry-run"])
+        self.assertIn("placeholder-head", _cli.validate_args(bad))
+
+    def test_forced_placeholder_config(self):
+        from gori_fixed.engine import EngineConfig
+        cfg = EngineConfig(placeholder_old_msg_ids=[64503])
+        self.assertEqual(cfg.placeholder_old_msg_ids,
+                         frozenset({64503}))
+        with self.assertRaises(ValueError):
+            EngineConfig(placeholder_old_msg_ids=[0])
+        src = read("src/gori_fixed/engine.py")
+        self.assertIn("forced_placeholder", src)
+        adapter = read("src/gori_deploy/telethon_adapter.py")
+        self.assertIn("Dummy DOCUMENT placeholder", adapter)
+        self.assertIn("placeholder-{msg.old_msg_id}.txt", adapter)
+        for rel in ("src/gori_deploy/turso_ledger.py",
+                    "src/gori_fixed/ledger.py"):
+            self.assertIn("kind=CASE", read(rel), rel)
 
 
 if __name__ == "__main__":

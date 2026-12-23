@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS uploads (
   file_name TEXT NOT NULL DEFAULT '',
   size INTEGER NOT NULL DEFAULT 0,
   caption TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT '',
+  media_kind TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (topic_root, old_msg_id)
 );
@@ -153,6 +155,7 @@ class Ledger:
                 ("uploads", "park_reason", "TEXT NOT NULL DEFAULT ''"),
                 ("uploads", "retry_after", "REAL"),
                 ("uploads", "media_kind", "TEXT NOT NULL DEFAULT ''"),
+                ("uploads", "kind", "TEXT NOT NULL DEFAULT ''"),
                 # Worker dispatch state (panel.js/cron.js); a
                 # pre-existing dispatch_lock gains these in place.
                 ("dispatch_lock", "last_dispatch", "INTEGER"),
@@ -934,10 +937,13 @@ class Ledger:
                       it["msg"].caption, now) for it in chunk])
                 cur = self.db.executemany(
                     """UPDATE uploads SET status=?, new_msg_id=?, placeholder=?,
+                         kind=CASE WHEN ? = 1 THEN 'placeholder'
+                                   ELSE kind END,
                          worker_id=?, fencing_token=?, updated_at=?
                        WHERE topic_root=? AND old_msg_id=?
                          AND status NOT IN ('done','dead','skipped')""",
                     [(it.get("status", "done"), it["new_msg_id"],
+                      int(bool(it.get("placeholder"))),
                       int(bool(it.get("placeholder"))), claim.worker_id,
                       claim.fencing_token, now, it["msg"].topic_root,
                       it["msg"].old_msg_id) for it in chunk])
@@ -1036,7 +1042,7 @@ class Ledger:
             if clash is not None:
                 raise ValueError("real copy already claimed by another row")
             self.db.execute(
-                "UPDATE uploads SET status='done', new_msg_id=?, placeholder=0, "
+                "UPDATE uploads SET status='done', new_msg_id=?, placeholder=0, kind=CASE WHEN media_kind IN ('video','document','photo') THEN media_kind WHEN kind='placeholder' THEN 'document' ELSE kind END, "
                 "updated_at=? WHERE topic_root=? AND old_msg_id=?",
                 (real_new_msg_id, now, msg.topic_root, msg.old_msg_id))
             self.db.execute("COMMIT")

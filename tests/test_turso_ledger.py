@@ -19,7 +19,7 @@ CREATE TABLE topics (
   allow_override INTEGER, cursor INTEGER, top_msg INTEGER);
 CREATE TABLE uploads (
   id INTEGER PRIMARY KEY AUTOINCREMENT, topic_root INTEGER,
-  old_msg_id INTEGER, new_msg_id INTEGER, status TEXT);
+  old_msg_id INTEGER, new_msg_id INTEGER, status TEXT, kind TEXT);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 """
 

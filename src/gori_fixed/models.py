@@ -349,6 +349,7 @@ class TopicResult:
     pending: list = field(default_factory=list)  # unsettled old_msg_ids
     completeness: object = None           # guarantees.CompletenessReport
     alarms: list = field(default_factory=list)
+    budget_stop: bool = False  # wave time/byte budget hit; resume next wave, not a park/alarm
     warnings: list = field(default_factory=list)
 
 

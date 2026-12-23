@@ -52,10 +52,12 @@ Known gaps needing live Telethon proof (do not call this done without it):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -68,6 +70,7 @@ from gori_fixed.models import (AmbiguousSendError, DefiniteSendError,
                                fingerprint_for, sanitize_file_name)
 
 __all__ = ["TelethonTransport", "MissingEnvError", "force_dc_port",
+           "session_hash", "fingerprint_profile",
            "force_dc_port_80",
            "extract_message_fields", "message_to_source", "message_to_dest",
            "normalize_chat_id"]
@@ -91,6 +94,36 @@ class MissingEnvError(ValueError):
         super().__init__(
             "missing required environment variables: "
             + ", ".join(self.missing))
+
+
+def session_hash(session_value: str) -> str:
+    """One-way id for duplicate-session guard. Compare hashes across
+    shards to prove no two shards share one auth key (the real cause of
+    AuthKeyDuplicated) WITHOUT printing/storing the session itself.
+    Never log the return value next to an account name in public logs;
+    equality comparison is the only intended use."""
+    return hashlib.sha256((session_value or "").encode()).hexdigest()
+
+
+_FINGERPRINT_PROFILES = {
+    # Stable per-shard device fingerprints. Pin ONLY at session rotation:
+    # changing device_model/system_version under a live auth key can look
+    # like a new device and invite re-auth; existing sessions keep
+    # Telethon defaults until rotated (Gemini verify, Lane C).
+    "desktop-linux": {"device_model": "Desktop", "system_version": "Linux",
+                      "app_version": "1.0", "lang_code": "en",
+                      "system_lang_code": "en"},
+    "desktop-windows": {"device_model": "Desktop", "system_version": "Windows 11",
+                        "app_version": "1.0", "lang_code": "en",
+                        "system_lang_code": "en"},
+}
+
+
+def fingerprint_profile(name: str) -> dict:
+    if name not in _FINGERPRINT_PROFILES:
+        raise ValueError(f"unknown fingerprint profile {name!r} "
+                         f"(want one of {sorted(_FINGERPRINT_PROFILES)})")
+    return dict(_FINGERPRINT_PROFILES[name])
 
 
 def normalize_chat_id(value):
@@ -528,7 +561,8 @@ class TelethonTransport:
     def __init__(self, client=None, bot_client=None, source_chat_id=None,
                  dest_chat_id=None, allowed_topics=None, renamed=None,
                  author_id=None, timeout=1800.0, send_timeout=None, dc_port=80,
-                 read_timeout=300.0, bot_timeout=120.0):
+                 read_timeout=300.0, bot_timeout=120.0,
+                 disk_reserve_bytes=512 * 1024 * 1024):
         self.client = client
         self.bot_client = bot_client
         self.source_chat_id = (normalize_chat_id(source_chat_id)
@@ -555,6 +589,8 @@ class TelethonTransport:
         self._loop = None
         self._loop_thread = None
         self._connected = False
+        self.disk_reserve_bytes = int(disk_reserve_bytes)
+        self.wave_deadline = None  # epoch seconds; set by cli per wave
 
     # ------------------------------------------------------------ env factory
     @classmethod
@@ -586,6 +622,21 @@ class TelethonTransport:
         api_id = _int_env(api_id_env)
         source_chat_id = _int_env(old_chat_env)
         dest_chat_id = _int_env(new_chat_env)
+        # Duplicate-session guard (opt-in): operator pins the expected
+        # hash at rotation; a swapped/duplicated session env refuses
+        # BEFORE connect instead of AuthKeyDuplicated mid-wave. Hash and
+        # session values are never logged.
+        expected_hash = (env.get("GORI_SESSION_HASH_EXPECTED") or "").strip().lower()
+        if expected_hash and session_hash(env[session_env]) != expected_hash:
+            raise ValueError(
+                f"{session_env} does not match GORI_SESSION_HASH_EXPECTED; "
+                "refusing to connect (possible duplicated/swapped session)")
+        # Fingerprint pin (opt-in, rotation only): default keeps Telethon
+        # defaults exactly as today, so the parked pilot is unchanged.
+        fp_kwargs = {}
+        if (env.get("GORI_FINGERPRINT_PIN") or "").strip() == "1":
+            fp_kwargs = fingerprint_profile(
+                (env.get("GORI_FINGERPRINT_PROFILE") or "desktop-linux").strip())
         # Lazy import: module must import cleanly without telethon.
         from telethon import TelegramClient
         from telethon.sessions import StringSession
@@ -593,7 +644,7 @@ class TelethonTransport:
             StringSession(env[session_env]), api_id, env[api_hash_env],
             flood_sleep_threshold=0,      # engine owns FloodWait policy
             request_retries=0,            # old retry-12 looped copies
-            connection_retries=1, retry_delay=1)
+            connection_retries=1, retry_delay=1, **fp_kwargs)
         bot_client = (_default_bot_http(env[bot_token_env])
                       if bot_token_env else None)
         # DC port: 80 only where 443 is proxied/blocked (InstaBox).
@@ -639,6 +690,49 @@ class TelethonTransport:
             future.cancel()
             raise timeout_error() from None
 
+    def set_wave_deadline(self, deadline_epoch):
+        """Bound in-flight calls by the wave budget: downloads (definite,
+        nothing sent) cap at the deadline; sends get deadline+600s grace
+        so a send already committing is not cut into ambiguity early."""
+        self.wave_deadline = float(deadline_epoch) if deadline_epoch else None
+
+    def _deadline_cap(self, limit, phase):
+        if not self.wave_deadline:
+            return limit
+        remaining = self.wave_deadline - time.time()
+        if phase == "download":
+            if remaining <= 0:
+                raise DefiniteSendError(
+                    "wave budget exhausted before download; nothing sent",
+                    meta={"phase": "download", "error_type": "WaveBudget"})
+            return min(limit, remaining)
+        if phase == "send":
+            return min(limit, max(remaining + 600.0, 60.0))
+        return limit
+
+    def _check_disk(self, directory, total_bytes):
+        """Refuse BEFORE downloading when free disk cannot hold the file
+        (album: all members at once) plus reserve. Definite: nothing
+        sent, engine parks head instead of dying mid-download."""
+        total = int(total_bytes or 0)
+        if total <= 0:
+            return
+        try:
+            usage = shutil.disk_usage(directory)
+            free = usage.free
+        except OSError:
+            return  # cannot measure: old behaviour, download decides
+        # Reserve capped at 5% of the filesystem: a fixed 512MiB reserve
+        # would refuse every send on a small tmpfs (this VM: 512M /tmp).
+        reserve = min(self.disk_reserve_bytes, usage.total // 20)
+        need = total + reserve
+        if free < need:
+            raise DefiniteSendError(
+                f"insufficient disk: need {need} bytes "
+                f"(file {total} + reserve {reserve}), "
+                f"free {free}; nothing downloaded or sent",
+                meta={"phase": "disk", "need_bytes": need, "free_bytes": free})
+
     def _call(self, func, *args, timeout=None, phase="read", **kwargs):
         """Call an async (or sync-returning) client method via the loop."""
         async def _invoke():
@@ -649,12 +743,12 @@ class TelethonTransport:
         if phase == "send":
             err = lambda: AmbiguousSendError(  # noqa: E731
                 "send timed out; may have committed, verify before retry")
-            limit = timeout or self.send_timeout
+            limit = self._deadline_cap(timeout or self.send_timeout, phase)
         elif phase == "download":
             err = lambda: DefiniteSendError(  # noqa: E731
                 "download timed out before any send",
                 meta={"phase": "download", "error_type": "TimeoutError"})
-            limit = timeout or self.timeout
+            limit = self._deadline_cap(timeout or self.timeout, phase)
         else:
             err = lambda: TimeoutError("telegram read timed out")  # noqa: E731
             limit = timeout or self.read_timeout
@@ -1154,6 +1248,7 @@ class TelethonTransport:
                 "poll requires bot copy", meta={"phase": "classify",
                                                 "media_kind": "poll"})
         with tempfile.TemporaryDirectory(prefix="gori-send-") as directory:
+            self._check_disk(directory, msg.size)
             path = self._download_one(msg, directory)
             thumb = self._thumb_for(msg, directory)
             ids = self._send_file_once(
@@ -1173,6 +1268,7 @@ class TelethonTransport:
         if not msgs:
             return []
         with tempfile.TemporaryDirectory(prefix="gori-album-") as directory:
+            self._check_disk(directory, sum(max(m.size or 0, 0) for m in msgs))
             paths = []
             for index, msg in enumerate(msgs):
                 subdir = os.path.join(directory, str(index))
@@ -1184,12 +1280,35 @@ class TelethonTransport:
 
     def send_placeholder(self, dest_topic_id, msg: SourceMessage,
                          text: str) -> int:
+        """Dummy DOCUMENT placeholder (Lane A): a small .txt document
+        carrying the placeholder caption+marker, so the real file can
+        later replace it in place via edit-media at the same topic
+        position (order preserved). Ledger settles dead+placeholder
+        and kind='placeholder', so site/catalog hide it."""
         self._check_dest_allowed(dest_topic_id)
         token = f"[gori:fp:{msg.fingerprint}]"
         if token not in text:
             suffix = "\n" + token
             text = text[:max(0, 4096 - len(suffix))].rstrip() + suffix
-        return self._send_text_once(dest_topic_id, text, msg)
+        with tempfile.TemporaryDirectory(
+                prefix="gori-placeholder-") as directory:
+            path = os.path.join(
+                directory, f"placeholder-{msg.old_msg_id}.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+            # Dummy identity, not the source file's: .txt name/mime,
+            # force_document; random_id stays msg's (dedupe).
+            import dataclasses
+            dummy = dataclasses.replace(
+                msg, file_name=f"placeholder-{msg.old_msg_id}.txt",
+                mime="text/plain", media_kind="document")
+            ids = self._send_file_once(
+                dest_topic_id, path, text, [dummy], None)
+        if not ids:
+            raise AmbiguousSendError(
+                "placeholder send returned no message id; "
+                "verify before any retry")
+        return ids[0]
 
     # ---------------------------------------------------------------- bot copy
     def bot_copy(self, dest_topic_id, msg: SourceMessage,

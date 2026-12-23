@@ -1403,6 +1403,11 @@ class TursoLedger:
                     "status=excluded.status, "
                     "new_msg_id=excluded.new_msg_id, "
                     "placeholder=excluded.placeholder, "
+                    # Lane A: dead placeholder hidden from site/catalog
+                    # (items query is status IN done/dead AND kind IN
+                    # video/document/photo); supersede restores kind.
+                    "kind=CASE WHEN excluded.placeholder=1 "
+                    "THEN 'placeholder' ELSE uploads.kind END, "
                     "worker_id=excluded.worker_id, "
                     "fencing_token=excluded.fencing_token, "
                     "updated_at=excluded.updated_at "
@@ -1490,7 +1495,10 @@ class TursoLedger:
                 raise ValueError("real copy already claimed by another row")
             s.execute(
                 "UPDATE uploads SET status='done', new_msg_id=?, "
-                "placeholder=0, updated_at=? "
+                "placeholder=0, kind=CASE "
+                "WHEN media_kind IN ('video','document','photo') "
+                "THEN media_kind WHEN kind='placeholder' "
+                "THEN 'document' ELSE kind END, updated_at=? "
                 "WHERE topic_root=? AND old_msg_id=?",
                 (real_new_msg_id, now, msg.topic_root, msg.old_msg_id),
                 idempotent=True)
@@ -1646,6 +1654,7 @@ UPLOAD_ADD_COLUMNS = {
     "park_reason": "TEXT NOT NULL DEFAULT ''",
     "retry_after": "REAL",
     "media_kind": "TEXT NOT NULL DEFAULT ''",
+    "kind": "TEXT NOT NULL DEFAULT ''",  # prod has it; placeholder hide
     "file_name": "TEXT NOT NULL DEFAULT ''",
     "size": "INTEGER NOT NULL DEFAULT 0",
     "caption": "TEXT NOT NULL DEFAULT ''",

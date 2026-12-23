@@ -156,7 +156,16 @@ def build_parser():
                    help="only this topic_root (0 = all pending topics)")
     p.add_argument("--batch-size", type=int, default=100)
     p.add_argument("--budget-minutes", type=float, default=45.0)
+    p.add_argument("--max-wave-gb", type=float, default=0.0,
+                   help="wave byte budget in GiB (0=unlimited; engine stops before exceeding, resume next wave)")
+    p.add_argument("--max-album-gb", type=float, default=0.0,
+                   help="album byte cap in GiB (0=unlimited; over-cap album parks whole)")
     p.add_argument("--lease-minutes", type=float, default=60.0)
+    p.add_argument("--placeholder-head", type=int, action="append",
+                   default=[], metavar="OLD_MSG_ID",
+                   help="operator-approved placeholder for this exact "
+                        "old_msg_id only (undownloadable source; "
+                        "requires --topic and --pilot)")
     p.add_argument("--plan-json", default="",
                    help="dry-run plan file (list of topic dicts)")
     p.add_argument("--session-env", default="TELEGRAM_SESSION",
@@ -175,11 +184,18 @@ def validate_args(args):
         return "pilot must be >=0 and batch-size 1..500"
     if args.budget_minutes <= 0 or args.lease_minutes <= 0:
         return "budget/lease minutes must be > 0"
+    if getattr(args, "max_wave_gb", 0) < 0 or getattr(args, "max_album_gb", 0) < 0:
+        return "max-wave-gb/max-album-gb must be >= 0"
     if args.budget_minutes >= args.lease_minutes:
         return (f"budget {args.budget_minutes}m must be < lease "
                 f"{args.lease_minutes}m (old system: 48 > 40)")
     if args.execute and args.dry_run:
         return "--execute and --dry-run are mutually exclusive"
+    ph = getattr(args, "placeholder_head", []) or []
+    if ph and (not args.topic or not args.pilot
+               or any(i <= 0 for i in ph)):
+        return ("--placeholder-head requires --topic, --pilot >= 1 "
+                "and positive old_msg_ids")
     if getattr(args, "discover_plan", "") and args.execute:
         return "--discover-plan is plan-only and cannot combine with --execute"
     return ""
@@ -651,10 +667,18 @@ def _execute_connected(args, ledger, transport, topic_entries,
                           if hasattr(ledger,
                                      "expected_fingerprint_counts")
                           else None)
+                if hasattr(transport, "set_wave_deadline"):
+                    transport.set_wave_deadline(deadline)
                 engine = Engine(ledger, transport, EngineConfig(
                     lease_seconds=lease_s, budget_seconds=budget_s,
                     expected_epoch=expected_epoch,
-                    expected_fingerprint_counts=counts))
+                    max_wave_bytes=int(getattr(args, "max_wave_gb", 0) * 1024**3),
+                    max_album_bytes=int(getattr(args, "max_album_gb", 0) * 1024**3),
+                    expected_fingerprint_counts=counts,
+                    placeholder_old_msg_ids=(
+                        frozenset(args.placeholder_head)
+                        if getattr(args, "placeholder_head", None)
+                        else None)))
                 chunks, oversize_head = album_chunks(prefix,
                                                      args.batch_size)
                 window_processed, stop_topic = 0, False
@@ -683,6 +707,9 @@ def _execute_connected(args, ledger, transport, topic_entries,
                         worst = max(worst, 3)
                         stop_topic = True
                         break
+                    if getattr(result, "budget_stop", False):
+                        stop_topic = True
+                        break  # wave budget: clean stop, resume next wave
                     if result.parked_at is not None:
                         worst = max(worst, 2)
                         stop_topic = True

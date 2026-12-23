@@ -70,6 +70,9 @@ class EngineConfig:
     # when set + adapter fills DestMessage.author_id, copies by any
     # other author are never adopted (marker is predictable)
     expected_fingerprint_counts: object = None
+    max_wave_bytes: int = 0   # 0 = unlimited; stop BEFORE starting a message/album that would exceed it (first unsettled always runs, else HoL deadlock)
+    max_album_bytes: int = 0  # 0 = unlimited; album over cap parks whole, never splits (adapter disk precheck is the hard limit)
+    placeholder_old_msg_ids: object = None  # operator-approved placeholder for these old_msg_ids ONLY (Lane A 64503: GetFile server hang on every route, diag 2026-12-23); None/empty = none, never a skip
     # B2 slice guarding: full-topic expected fingerprint multiset
     # (ledger.expected_fingerprint_counts) when `messages` is only a
     # slice of the topic. Guard/completeness excess alarms judge
@@ -107,6 +110,18 @@ class EngineConfig:
                     raise ValueError(
                         "expected_fingerprint_counts values must be "
                         ">= 0 ints keyed by fingerprint str")
+        for name in ("max_wave_bytes", "max_album_bytes"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"{name} must be an int >= 0, got {v!r}")
+        if self.placeholder_old_msg_ids is not None:
+            ids = self.placeholder_old_msg_ids
+            if not isinstance(ids, (set, frozenset, tuple, list)) or any(
+                    isinstance(i, bool) or not isinstance(i, int) or i <= 0
+                    for i in ids):
+                raise ValueError(
+                    "placeholder_old_msg_ids must be positive ints")
+            self.placeholder_old_msg_ids = frozenset(ids)
         if self.budget_seconds >= self.lease_seconds:
             raise ValueError("budget must be < lease (old: 48 > 40)")
 
@@ -630,8 +645,48 @@ class Engine:
             return result
 
         i = 0
+        wave_deadline = self.clock() + self.cfg.budget_seconds
+        wave_bytes = 0
+        wave_started = 0
         while i < len(messages):
             msg = messages[i]
+            # Per-message wave budget (Lane C): checked BEFORE intent/send,
+            # so a stop burns no attempt and parks nothing; next wave
+            # resumes at the same head. A single call already in flight is
+            # bounded by the transport deadline (adapter), not here.
+            _album_end = i + 1
+            if msg.grouped_id is not None:
+                while (_album_end < len(messages)
+                       and messages[_album_end].grouped_id == msg.grouped_id):
+                    _album_end += 1
+            _unit = messages[i:_album_end]
+            _unit_bytes = sum(max(m.size or 0, 0) for m in _unit)
+            _unsettled = [m for m in _unit if not (
+                (uploads_map.get(m.old_msg_id) or {}).get("status") in SETTLED)]
+            if _unsettled and wave_started:
+                if self.clock() >= wave_deadline:
+                    result.parked_at = msg.old_msg_id
+                    result.budget_stop = True
+                    result.reason = ("wave_budget: time budget exhausted; "
+                                     "resume next wave at head")
+                    return result
+                if (self.cfg.max_wave_bytes
+                        and wave_bytes + _unit_bytes > self.cfg.max_wave_bytes):
+                    result.parked_at = msg.old_msg_id
+                    result.budget_stop = True
+                    result.reason = (f"wave_budget: byte budget "
+                                     f"{self.cfg.max_wave_bytes} would be exceeded "
+                                     f"({wave_bytes}+{_unit_bytes}); resume next wave")
+                    return result
+            if (self.cfg.max_album_bytes and len(_unit) > 1
+                    and _unit_bytes > self.cfg.max_album_bytes and _unsettled):
+                return self._park(
+                    claim, msg, result,
+                    f"album_too_large_bytes: {_unit_bytes} > "
+                    f"{self.cfg.max_album_bytes}; album parked whole, never split") or result
+            if _unsettled:
+                wave_started += 1
+                wave_bytes += _unit_bytes
             # Album: consecutive same grouped_id = one intent set, one send.
             if msg.grouped_id is not None:
                 j = i
@@ -1025,6 +1080,13 @@ class Engine:
         # themselves: ONE ledgered placeholder, counted by completeness,
         # never silently dropped and never faked as a real copy.
         placeholder_only = msg.media_kind in ("service", "placeholder")
+        # Operator-approved placeholder (undownloadable source file):
+        # same ledgered dead+placeholder settle, order preserved, bot
+        # copy NOT tried (bot is not in the source chat; diag proved
+        # the file bytes hang server-side on every route).
+        forced_placeholder = bool(
+            self.cfg.placeholder_old_msg_ids
+            and msg.old_msg_id in self.cfg.placeholder_old_msg_ids)
         attempts = 0
         flood_total = 0.0
         flood_waits = 0
@@ -1032,10 +1094,11 @@ class Engine:
             self._heartbeat_or_stop(claim, topic_row=topic_row)
             topic_row = None  # retries re-read the lease
             try:
-                if oversize or placeholder_only:
+                if oversize or placeholder_only or forced_placeholder:
                     # Bot copy has no 2GB ceiling: try it before placeholder
                     # (not for service events -- bot cannot recreate those).
-                    if self.cfg.bot_fallback and not placeholder_only:
+                    if self.cfg.bot_fallback and not placeholder_only \
+                            and not forced_placeholder:
                         try:
                             return self.transport.bot_copy(dest_topic_id, msg, caption), "done", False
                         except DefiniteSendError:
@@ -1049,7 +1112,7 @@ class Engine:
                             raise DefiniteSendError("oversize bot copy ambiguous, unverified; park")
                     text = (f"[placeholder] {msg.media_kind or 'file'} "
                             f"{msg.file_name} ({msg.size} bytes) "
-                            f"{'service event; cannot be recreated' if placeholder_only else 'exceeds upload ceiling; manual upload needed'}. "
+                            f"{'service event; cannot be recreated' if placeholder_only else 'source file undownloadable (GetFile server hang, diag 2026-12-23); placeholder preserves order, edit/replace with real file when available' if forced_placeholder else 'exceeds upload ceiling; manual upload needed'}. "
                             f"{msg.caption} {msg.marker}")
                     if len(text) > 4096:  # truncate body, never the marker
                         suffix = " " + msg.marker

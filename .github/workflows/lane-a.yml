@@ -1,0 +1,274 @@
+# Lane A operator doors (2026-12-23). Dispatch ONLY, exact confirm per
+# job, hard-coded scope. Migrate stays disabled_manually, cron [].
+# - BACKUP-EDIT-TEST: dummy document send/edit/delete in Backup 4119.
+# - PLACEHOLDER-64503: Pratham head placeholder only (pilot 1, shard 0).
+# - APPEND-UP-POLICE: Up police 60985 pilot 1 (shard 2).
+# - APPEND-DOUBT: Doubt 93448 pilot 4 (shard 2); skip 1->0 before,
+#   restore 0->1 always after (execute only; dry-run touches nothing).
+# Dry-run (default) receives NO secret values and sends/writes 0.
+name: lane-a
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "BACKUP-EDIT-TEST | PLACEHOLDER-64503 | APPEND-UP-POLICE | APPEND-DOUBT"
+        type: string
+        default: ""
+        required: true
+      dry_run:
+        description: "Dry-run (plan only, no secrets)"
+        type: boolean
+        default: true
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: gori2-lane-a
+  cancel-in-progress: false
+jobs:
+  backup-edit-test:
+    name: backup edit test (shard 0)
+    if: ${{ inputs.confirm == 'BACKUP-EDIT-TEST' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+    steps:
+      - name: Validate guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM_RAW" = "BACKUP-EDIT-TEST" ] || { echo "::error::confirm mismatch"; exit 1; }
+          [[ "$DRY_RUN_RAW" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Backup dummy document edit test (topic 4119, shard 0)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_0 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+          GORI_LANE_A_CONFIRM: BACKUP-EDIT-TEST
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          if [ "$DRY_RUN" = "false" ]; then
+            python lane_a_ops.py --mode backup-edit-test --execute
+          else
+            python lane_a_ops.py --mode backup-edit-test
+          fi
+  placeholder-64503:
+    name: placeholder 64503 Pratham head (shard 0)
+    if: ${{ inputs.confirm == 'PLACEHOLDER-64503' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+    steps:
+      - name: Validate guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM_RAW" = "PLACEHOLDER-64503" ] || { echo "::error::confirm mismatch"; exit 1; }
+          [[ "$DRY_RUN_RAW" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Placeholder 64503 only (shard 0)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_0 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 0 --pilot 1 --topic 61731 --placeholder-head 64503 --budget-minutes 45 --lease-minutes 60)
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+  append-up-police:
+    name: append Up police 60985 pilot 1 (shard 2)
+    if: ${{ inputs.confirm == 'APPEND-UP-POLICE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+    steps:
+      - name: Validate guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM_RAW" = "APPEND-UP-POLICE" ] || { echo "::error::confirm mismatch"; exit 1; }
+          [[ "$DRY_RUN_RAW" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Append Up police 60985 pilot 1 (shard 2)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_2 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 2 --pilot 1 --topic 60985 --budget-minutes 45 --lease-minutes 60)
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+  append-doubt:
+    name: append Doubt 93448 pilot 4 (shard 2)
+    if: ${{ inputs.confirm == 'APPEND-DOUBT' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+    steps:
+      - name: Validate guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM_RAW" = "APPEND-DOUBT" ] || { echo "::error::confirm mismatch"; exit 1; }
+          [[ "$DRY_RUN_RAW" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Doubt skip 1->0 (execute only)
+        if: ${{ inputs.dry_run == false }}
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_2 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+          GORI_LANE_A_CONFIRM: DOUBT-SKIP
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python lane_a_ops.py --mode doubt-skip --set 0 --execute
+      - name: Append Doubt 93448 pilot 4 (shard 2)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_2 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 2 --pilot 4 --topic 93448 --budget-minutes 45 --lease-minutes 60)
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+      - name: Doubt skip restore 0->1 (execute only, always)
+        if: ${{ always() && inputs.dry_run == false }}
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_2 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+          GORI_LANE_A_CONFIRM: DOUBT-SKIP
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python lane_a_ops.py --mode doubt-skip --set 1 --execute
