@@ -225,7 +225,8 @@ def _is_transient_download(exc):
     text = (type(exc).__name__ + " " + str(exc)).lower()
     return any(h in text for h in (
         "timeout", "timed out", "internal issues", "getfile",
-        "connection", "disconnected", "temporarily"))
+        "connection", "disconnected", "temporarily",
+        "unsuccessful", "request was"))
 
 
 def _definite_meta(exc, phase):
@@ -960,20 +961,20 @@ class TelethonTransport:
     def _download_one(self, msg: SourceMessage, directory: str) -> str:
         """Download to a sanitized temp path, size-verified. File-
         reference expiry / transient GetFile timeout refreshes the
-        source message and retries the download up to 3 attempts
+        source message and retries the download up to 5 attempts
         (never the send). All failures here are definite: nothing
         has been sent yet."""
         client = self._require_client()
         name = sanitize_file_name(msg.file_name) or f"{msg.old_msg_id}.bin"
         path = os.path.join(directory, name)
         raw = self._raw_source(msg)
-        for attempt in (1, 2, 3):
+        for attempt in (1, 2, 3, 4, 5):
             force_dc_port_80(client)   # getConfig may have clobbered 443
             try:
                 result = self._call(client.download_media, raw, file=path,
                                     phase="download")
             except Exception as exc:
-                if attempt < 3 and (_is_file_ref_expired(exc)
+                if attempt < 5 and (_is_file_ref_expired(exc)
                                     or _is_transient_download(exc)):
                     # Refresh reference + drop partial file, retry
                     # DOWNLOAD only. Nothing sent yet: definite-safe.
