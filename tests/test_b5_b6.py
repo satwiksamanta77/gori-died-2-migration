@@ -33,10 +33,14 @@ class TestB5DoorsRetired(unittest.TestCase):
                     "tests/test_session_test.py"):
             self.assertFalse((DEPLOY / rel).exists(), rel)
 
-    def test_only_migrate_and_connectivity_workflows(self):
+    def test_only_migrate_connectivity_and_pilot_workflows(self):
+        # GATE4: pilot.yml added (dispatch-only, confirm PILOT10,
+        # hard-coded shard 0 / Pratham 10; see test_pilot_workflow).
+        # No send/delete test door returns with it.
         names = sorted(p.name for p in
                        (DEPLOY / ".github/workflows").glob("*.yml"))
-        self.assertEqual(names, ["connectivity-test.yml", "migrate.yml"])
+        self.assertEqual(names, ["connectivity-test.yml", "migrate.yml",
+                                 "pilot.yml"])
 
     def test_no_imports_of_retired_modules(self):
         for path in DEPLOY.rglob("*.py"):

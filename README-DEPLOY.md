@@ -15,6 +15,10 @@ only, never values.
 ```
 .github/workflows/migrate.yml   dispatch-only, dry-run default, 5 shard
                                 jobs, each job sees ONLY its own session
+.github/workflows/pilot.yml     GATE4 pilot ONLY: dispatch-only,
+                                confirm PILOT10, dry-run default,
+                                hard-coded shard 0 / Pratham
+                                topic_root 61731 / --pilot 10
 requirements.txt                telethon==1.46.0 (box version)
 src/gori_fixed/                 simulation-proven core (copy of ../src;
                                 keep in sync until push, then this wins)
@@ -167,9 +171,20 @@ Fixed 2026-12-23 (pre-start audit B2; `tests/test_b2_seam.py`):
    `new_msg_id` rows) → apply_migration with approval flags → epoch.
 6. Connectivity test proves existing sessions; fresh sessions/rotation
    only for failed or non-exclusive accounts.
-7. One-shard pilot: Pratham pilot 10 from src 64503 / Index 2545
-   (or Up police 1 PDF), cron paused, one session only. Pass =
-   exactly-once in dest, 1 ledger row/key, cursor = settled prefix.
+7. One-shard pilot: Pratham pilot 10 from src 64503 / Index 2545,
+   cron paused, one session only, via `.github/workflows/pilot.yml`
+   (GATE4 prep; pushing it runs nothing, migrate stays
+   `disabled_manually`, cron schedules stay `[]`). Dispatch inputs:
+   dry proof `confirm=PILOT10`, `dry_run=true` (no secret values,
+   CLI `--shard 0 --pilot 10 --topic 61731 --dry-run`, sends=0);
+   real pilot only after its own approval + epoch variable set:
+   `confirm=PILOT10`, `dry_run=false` (secrets conditional on
+   execute, `vars.EXPECTED_DB_EPOCH` required, same hard-coded CLI
+   scope with `--execute`). Doubt (skip=1, 4 pending) is held in
+   queue, not in the pilot; discovery stays plan-only. An album
+   straddling the cap defers whole, so confirmed may be <10.
+   Pass = exactly-once in dest, 1 ledger row/key, cursor = settled
+   prefix.
 8. Append 678 in batches of 100 (Pratham 673, Up police 1, Doubt 4),
    rescan per topic.
 9. **User manually enables the Action**, cron still paused, dispatch
