@@ -218,7 +218,9 @@ def build_client(env, mode):
     from telethon.sessions import StringSession
     api_id = int(env["TELEGRAM_API_ID"])
     if mode == "bot":
-        client = TelegramClient(StringSession(), api_id,
+        _sess = StringSession()
+        _sess.set_dc(5, "91.108.56.130", 80)  # empty bot session defaults DC2; port80/DC2 fails (gori-watch lesson, DC5 verified)
+        client = TelegramClient(_sess, api_id,
                                 env["TELEGRAM_API_HASH"],
                                 flood_sleep_threshold=0, request_retries=0,
                                 connection_retries=1, retry_delay=1)
