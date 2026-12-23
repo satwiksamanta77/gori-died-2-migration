@@ -389,6 +389,16 @@ class Heartbeat(threading.Thread):
         self.stop_flag.set()
 
 
+def _close_transport(transport):
+    close = getattr(transport, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exc:  # noqa: BLE001 - close must not mask result
+            log("transport_close_failed",
+                error=f"{type(exc).__name__}: {exc}")
+
+
 def execute(args, env=None, ledger=None, transport=None):
     env = os.environ if env is None else env
     if env.get("GORI_EXECUTE_CONFIRM") != "1":
@@ -433,6 +443,28 @@ def execute(args, env=None, ledger=None, transport=None):
         transport = TelethonTransport.from_env(
             session_env=args.session_env, environ=env,
             allowed_topics=allowed)
+    # Connect BEFORE any claim/fetch: a disconnected client crashed
+    # pilot run 51346101881 pre-send and quarantined the topic via
+    # unconfirmed release. Connect failure = park outcome (exit 2),
+    # no claim taken, nothing quarantined.
+    connect = getattr(transport, "connect", None)
+    if callable(connect):
+        try:
+            connect()
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            log("transport_connect_failed",
+                error=f"{type(exc).__name__}: {exc}")
+            _close_transport(transport)
+            return 2
+    try:
+        return _execute_connected(args, ledger, transport,
+                                  topic_entries, expected_epoch)
+    finally:
+        _close_transport(transport)
+
+
+def _execute_connected(args, ledger, transport, topic_entries,
+                       expected_epoch):
     from gori_fixed.engine import Engine, EngineConfig
     from gori_fixed.guarantees import backoff_delay
     from gori_fixed.models import (FencingError, HeadOfLineError,
@@ -546,18 +578,32 @@ def execute(args, env=None, ledger=None, transport=None):
                         detail="ledger lacks register_expected_ids; "
                                "compare+park still enforced")
                 fetched, missing_ids, wrong_ids = [], [], []
-                for i in range(0, len(window_ids), args.batch_size):
-                    part = window_ids[i:i + args.batch_size]
-                    detailed = getattr(
-                        transport, "fetch_source_messages_detailed", None)
-                    if callable(detailed):
-                        got = detailed(topic_root, part)
-                        fetched += got.get("messages") or []
-                        missing_ids += got.get("missing") or []
-                        wrong_ids += got.get("wrong_topic") or []
-                    else:
-                        fetched += transport.fetch_source_messages(
-                            topic_root, part)
+                try:
+                    for i in range(0, len(window_ids), args.batch_size):
+                        part = window_ids[i:i + args.batch_size]
+                        detailed = getattr(
+                            transport,
+                            "fetch_source_messages_detailed", None)
+                        if callable(detailed):
+                            got = detailed(topic_root, part)
+                            fetched += got.get("messages") or []
+                            missing_ids += got.get("missing") or []
+                            wrong_ids += got.get("wrong_topic") or []
+                        else:
+                            fetched += transport.fetch_source_messages(
+                                topic_root, part)
+                except (ConnectionError, TimeoutError, OSError) as exc:
+                    # Pre-send fetch failure: park at head, stop topic,
+                    # release confirmed (no quarantine crash). Nothing
+                    # past the head is processed; retry next wave.
+                    reason = (f"connection_error_fetch: "
+                              f"{type(exc).__name__}: {exc}")
+                    retry_after = park_head(process_ids[0], reason)
+                    log("connection_park", topic_root=topic_root,
+                        parked_at=process_ids[0], reason=reason,
+                        retry_after=retry_after)
+                    worst = max(worst, 2)
+                    break
                 prefix, missing_head, missing_reason, extra = \
                     split_strict_prefix(topic_root, process_ids, fetched,
                                         missing_ids, wrong_ids)
