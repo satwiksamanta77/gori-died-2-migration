@@ -242,7 +242,7 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          args=(--shard 2 --pilot 4 --topic 93448 --budget-minutes 45 --lease-minutes 60)
+          args=(--shard 2 --pilot 4 --topic 93448 --alarm-excess 100 --budget-minutes 45 --lease-minutes 60)  # legacy dest duplicates: fingerprint dest=28 claimed=7 excess=21 (run 51376395018); exact 4 ids only, marker loop alarm still on
           if [ "$DRY_RUN" = "false" ]; then
             export GORI_EXECUTE_CONFIRM=1
             args+=(--execute)

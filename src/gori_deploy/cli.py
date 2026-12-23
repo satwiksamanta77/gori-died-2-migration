@@ -161,6 +161,10 @@ def build_parser():
     p.add_argument("--max-album-gb", type=float, default=0.0,
                    help="album byte cap in GiB (0=unlimited; over-cap album parks whole)")
     p.add_argument("--lease-minutes", type=float, default=60.0)
+    p.add_argument("--alarm-excess", type=int, default=10,
+                   help="guard duplicate-excess alarm threshold "
+                        "(operator override for legacy-duplicate "
+                        "dest topics; requires --topic and --pilot)")
     p.add_argument("--placeholder-head", type=int, action="append",
                    default=[], metavar="OLD_MSG_ID",
                    help="operator-approved placeholder for this exact "
@@ -191,6 +195,11 @@ def validate_args(args):
                 f"{args.lease_minutes}m (old system: 48 > 40)")
     if args.execute and args.dry_run:
         return "--execute and --dry-run are mutually exclusive"
+    if getattr(args, "alarm_excess", 10) != 10 and (
+            not args.topic or not args.pilot
+            or args.alarm_excess < 0):
+        return ("--alarm-excess override requires --topic, "
+                "--pilot >= 1 and value >= 0")
     ph = getattr(args, "placeholder_head", []) or []
     if ph and (not args.topic or not args.pilot
                or any(i <= 0 for i in ph)):
@@ -675,6 +684,7 @@ def _execute_connected(args, ledger, transport, topic_entries,
                     max_wave_bytes=int(getattr(args, "max_wave_gb", 0) * 1024**3),
                     max_album_bytes=int(getattr(args, "max_album_gb", 0) * 1024**3),
                     expected_fingerprint_counts=counts,
+                    alarm_excess=getattr(args, "alarm_excess", 10),
                     placeholder_old_msg_ids=(
                         frozenset(args.placeholder_head)
                         if getattr(args, "placeholder_head", None)
