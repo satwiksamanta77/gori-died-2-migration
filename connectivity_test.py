@@ -144,6 +144,47 @@ async def run_dest_topic(client, *, shard, dest_id, topic_id, limit, env):
     emit(env, event="dest_topic", **r); return r
 
 
+async def run_download_probe(client, *, shard, source_id, msg_id, env):
+    """READ-ONLY: fetch source msg, try first download chunks only."""
+    r = {"shard": shard, "pass": False, "sends": 0, "writes": 0,
+         "msg_id": msg_id, "probes": []}
+    try:
+        port = int(env.get("GORI_DC_PORT") or 80)
+        from gori_deploy.telethon_adapter import force_dc_port
+        force_dc_port(client, port); await client.connect()
+        force_dc_port(client, port)
+        me = await client.get_me(); r["username"] = getattr(me,"username",None)
+        r["dc_port"] = port
+        sess = getattr(client, "session", None)
+        r["session_dc"] = getattr(sess, "dc_id", None)
+        src = await client.get_entity(source_id)
+        msgs = await client.get_messages(src, ids=msg_id)
+        msg = msgs[0] if isinstance(msgs, list) else msgs
+        doc = getattr(msg, "document", None)
+        r["doc_dc"] = getattr(doc, "dc_id", None)
+        r["doc_size"] = getattr(doc, "size", None)
+        for part_kb in (512, 128, 64):
+            t0 = time.time()
+            try:
+                async for chunk in client.iter_download(
+                        msg, chunk_size=part_kb*1024):
+                    r["probes"].append({"part_kb": part_kb, "ok": True,
+                        "bytes": len(chunk),
+                        "secs": round(time.time()-t0,2)})
+                    break
+            except Exception as e:
+                r["probes"].append({"part_kb": part_kb, "ok": False,
+                    "error": scrub(f"{type(e).__name__}: {e}", env),
+                    "secs": round(time.time()-t0,2)})
+        r["pass"] = any(p["ok"] for p in r["probes"])
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
+    finally:
+        try: await client.disconnect()
+        except Exception: pass
+    emit(env, event="download_probe", **r); return r
+
+
 def turso_select(url, token, sql):
     base = url.strip().rstrip("/")
     if base.startswith("libsql://"): base = "https://" + base[len("libsql://"):]
@@ -193,7 +234,7 @@ def run_turso(env):
 
 def main(argv=None, environ=None) -> int:
     env = os.environ if environ is None else environ
-    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic"), required=True)
+    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic","download-probe"), required=True)
     p.add_argument("--shard", default="0"); p.add_argument("--execute", action="store_true")
     p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15)
     a = p.parse_args(argv)
@@ -203,6 +244,7 @@ def main(argv=None, environ=None) -> int:
         print(json.dumps({"event":"config_error","error":"confirm mismatch"})); return 4
     need = {"account": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
             "dest-topic": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","NEW_CHAT_ID"),
+            "download-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID"),
             "bot": ("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH"),
             "turso": ("TURSO_URL","TURSO_DB_TOKEN")}[a.mode]
     missing = [k for k in need if not env.get(k)]
@@ -216,6 +258,9 @@ def main(argv=None, environ=None) -> int:
         print(json.dumps({"event":"bot_token_shape","len":len(t),"colon":t.count(":"),"digits_before_colon":t.split(":")[0].isdigit()}))
     if a.mode == "turso": r = run_turso(env)
     elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
+    elif a.mode == "download-probe": r = asyncio.run(run_download_probe(
+        build_client(env, "account"), shard=a.shard,
+        source_id=int(env["OLD_CHAT_ID"]), msg_id=64503, env=env))
     elif a.mode == "dest-topic": r = asyncio.run(run_dest_topic(
         build_client(env, "account"), shard=a.shard,
         dest_id=int(env["NEW_CHAT_ID"]), topic_id=a.topic,
