@@ -152,7 +152,7 @@ async def run_download_probe(client, *, shard, source_id, msg_id, env):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
     from gori_deploy.telethon_adapter import force_dc_port
-    for port, retries in ((443,0),(443,5),(80,5)):
+    for port, retries in ((443,0),):
         c = TelegramClient(StringSession(env["TELEGRAM_SESSION"]),
             int(env["TELEGRAM_API_ID"]), env["TELEGRAM_API_HASH"],
             flood_sleep_threshold=0, request_retries=retries,
@@ -232,7 +232,7 @@ def main(argv=None, environ=None) -> int:
     env = os.environ if environ is None else environ
     p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic","download-probe"), required=True)
     p.add_argument("--shard", default="0"); p.add_argument("--execute", action="store_true")
-    p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15)
+    p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15); p.add_argument("--msg", type=int, default=64503); p.add_argument("--chat", choices=("old","new"), default="old")
     a = p.parse_args(argv)
     if not a.execute:
         print(json.dumps({"event":"dry_run_plan","mode":a.mode,"sends":0,"writes":0})); return 0
@@ -240,7 +240,7 @@ def main(argv=None, environ=None) -> int:
         print(json.dumps({"event":"config_error","error":"confirm mismatch"})); return 4
     need = {"account": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
             "dest-topic": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","NEW_CHAT_ID"),
-            "download-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID"),
+            "download-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
             "bot": ("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH"),
             "turso": ("TURSO_URL","TURSO_DB_TOKEN")}[a.mode]
     missing = [k for k in need if not env.get(k)]
@@ -256,7 +256,7 @@ def main(argv=None, environ=None) -> int:
     elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
     elif a.mode == "download-probe": r = asyncio.run(run_download_probe(
         build_client(env, "account"), shard=a.shard,
-        source_id=int(env["OLD_CHAT_ID"]), msg_id=64503, env=env))
+        source_id=int(env["OLD_CHAT_ID"] if a.chat=="old" else env["NEW_CHAT_ID"]), msg_id=a.msg, env=env))
     elif a.mode == "dest-topic": r = asyncio.run(run_dest_topic(
         build_client(env, "account"), shard=a.shard,
         dest_id=int(env["NEW_CHAT_ID"]), topic_id=a.topic,
