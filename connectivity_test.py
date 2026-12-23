@@ -43,6 +43,15 @@ async def run_bot(client, *, env):
         r.update(account_id=me.id, username=getattr(me, "username", None), **{"pass": True})
     except Exception as e:
         r["error"] = scrub(f"{type(e).__name__}: {e}", env); r["error_class"] = type(e).__name__
+        # Distinguish invalid token vs MTProto/DC failure: Bot API getMe
+        # is read-only, sends nothing.
+        try:
+            import urllib.request as u
+            with u.urlopen("https://api.telegram.org/bot" + env["BOT_TOKEN"] + "/getMe", timeout=20) as resp:
+                d = json.loads(resp.read())
+            r["bot_api_ok"] = bool(d.get("ok")); r["bot_api_username"] = (d.get("result") or {}).get("username")
+        except Exception as e2:
+            r["bot_api_ok"] = False; r["bot_api_error"] = scrub(f"{type(e2).__name__}: {e2}", env)
     finally:
         try: await client.disconnect()
         except Exception: pass
@@ -74,6 +83,12 @@ def run_turso(env):
     try:
         url, token = env["TURSO_URL"].strip().strip("\"\x27"), env["TURSO_DB_TOKEN"].strip().strip("\"\x27")
         r["token_len"]=len(token); r["token_dots"]=token.count("."); r["url_scheme"]=url.split("://")[0] if "://" in url else "none"
+        try:
+            import base64 as b64
+            payload = token.split(".")[1]; payload += "=" * (-len(payload) % 4)
+            claims = json.loads(b64.urlsafe_b64decode(payload))
+            r["jwt_claim_keys"] = sorted(claims.keys()); r["jwt_exp"] = claims.get("exp"); r["jwt_iat"] = claims.get("iat")
+        except Exception: r["jwt_claim_keys"] = "undecodable"
         if not url or not token: raise RuntimeError("TURSO_URL/TURSO_DB_TOKEN empty")
         r["host"] = url.split("://")[-1].split("/")[0]
         r["uploads_by_status"] = {row[0]: int(row[1]) for row in turso_select(
