@@ -40,7 +40,8 @@ class TestB5DoorsRetired(unittest.TestCase):
         names = sorted(p.name for p in
                        (DEPLOY / ".github/workflows").glob("*.yml"))
         # verify-dest.yml: read-only dest tail, shard2, no send door.
-        self.assertEqual(names, ["append-pratham.yml", "connectivity-test.yml", "lane-a.yml",
+        self.assertEqual(names, ["append-pratham-slots.yml", "append-pratham.yml",
+                          "connectivity-test.yml", "lane-a.yml",
                                  "migrate.yml", "pilot.yml",
                                  "verify-dest.yml"])
         vd = (DEPLOY / ".github/workflows/verify-dest.yml").read_text()

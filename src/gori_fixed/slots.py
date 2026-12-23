@@ -1,0 +1,507 @@
+"""Placeholder-slot multi-shard append (DEFAULT OFF, opt-in only).
+
+Idea: reserve a strict prefix batch of pending messages, pre-create
+dummy DOCUMENT placeholders in destination order, then let N shard
+accounts edit their own placeholders in parallel with the real files.
+Destination order is fixed by the dummy positions; edits never move
+a message, so out-of-order completion cannot break order.
+
+Hard Telegram constraints this design is built around (official
+MTProto docs, messages.editMessage):
+  * MESSAGE_AUTHOR_REQUIRED -- only the author can edit a message in
+    a supergroup/forum. The 5 shard sessions are 5 distinct
+    accounts, so a placeholder MUST be created by the same shard
+    that will edit it. One coordinator creating all dummies and 5
+    shards editing them cannot work. Creation is therefore
+    round-robin: slot i is assigned shard i % shard_count, and
+    creation is turn-gated in ledger order (slot k may be created
+    only after k-1 is ledgered), while edits run in parallel.
+  * MESSAGE_EDIT_TIME_EXPIRED -- edits die ~48h after creation in
+    groups. Pre-creating placeholders for the whole pending tail
+    (hundreds of files, days of edits) would strand expired
+    dummies. Batches are small (pilot 10, then 25/50), sized so
+    the slowest shard finishes well inside the window, and the
+    engine refuses to START an edit after `edit_start_deadline_s`
+    (default 36h) so an upload cannot straddle expiry.
+
+Ledger states (uploads.status): pending -> slot_reserved (assigned,
+no dummy yet, intent-first) -> slot (dummy ledgered, new_msg_id =
+dummy id, placeholder=1, kind='placeholder', hidden from site) ->
+done (edited + verified, same new_msg_id, placeholder=0). Slot
+rows are UNSETTLED: cursor/head-of-line do not jump them, normal
+append waves refuse the topic while slot rows exist, and settling
+one slot out of order is allowed only through settle_slot_done,
+which recomputes the cursor as the settled manifest prefix.
+
+Ambiguity is asymmetric and favourable: an ambiguous dummy CREATE
+is verify/adopt-or-park (never a blind second dummy, which would
+duplicate the slot); an ambiguous EDIT is verify-then-retry on the
+SAME message id, which can never duplicate a message.
+
+Albums (grouped_id), text, poll, service, photo/sticker/voice,
+missing/unknown and oversize messages are ineligible: a single
+dummy cannot be edited into an album member or a photo. A batch
+stops at the first ineligible message (strict prefix, never skip).
+"""
+from __future__ import annotations
+
+import math
+import re
+import time
+from dataclasses import dataclass, field
+
+from .models import (CAPTION_LIMIT, UPLOAD_CEILING_BYTES,
+                     AmbiguousSendError, DefiniteSendError,
+                     FloodWaitError, LeaseLost, normalize_name)
+
+SLOT_ELIGIBLE_MEDIA_KINDS = ("video", "document", "audio",
+                             "animation", "")
+_BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def valid_batch_id(batch_id) -> bool:
+    return isinstance(batch_id, str) and bool(_BATCH_ID_RE.match(batch_id))
+
+
+def slot_ineligible_reason(msg) -> str:
+    """'' if msg may occupy a slot, else the refusal reason."""
+    if getattr(msg, "kind", None) != "media":
+        return f"kind={getattr(msg, 'kind', None)!r} is not media"
+    if getattr(msg, "grouped_id", None) is not None:
+        return "album member (grouped_id): dummy cannot become album"
+    mk = getattr(msg, "media_kind", "") or ""
+    if mk not in SLOT_ELIGIBLE_MEDIA_KINDS:
+        return f"media_kind={mk!r} cannot replace a document dummy"
+    if not msg.size or msg.size <= 0:
+        return "size unknown/zero: edit verify would be blind"
+    if msg.size > UPLOAD_CEILING_BYTES:
+        return "oversize: exceeds upload ceiling, bot/manual route"
+    return ""
+
+
+def placeholder_text(msg) -> str:
+    """Dummy caption, <= CAPTION_LIMIT (media caption limit; the old
+    4096 cap risked MEDIA_CAPTION_TOO_LONG). Must start with
+    '[placeholder]' and carry marker + fp token: message_to_dest
+    derives fingerprint 'placeholder:<fp>' from exactly that shape,
+    which is how verify/adopt tells dummy from real copy."""
+    suffix = f"\n{msg.marker} [gori:fp:{msg.fingerprint}]"
+    head = f"[placeholder] {msg.media_kind or 'file'} {msg.file_name} " \
+           f"({msg.size} bytes) slot reserved; real file replaces " \
+           f"this dummy in place."
+    room = CAPTION_LIMIT - len(suffix)
+    return head[:max(0, room)].rstrip() + suffix
+
+
+def verify_placeholder(dest, msg, dest_topic_id) -> str:
+    """'' if dest is exactly this msg's dummy, else reason."""
+    if dest is None:
+        return "placeholder not found in dest"
+    if dest.dest_topic_id != dest_topic_id:
+        return (f"placeholder {dest.new_msg_id} in topic "
+                f"{dest.dest_topic_id}, expected {dest_topic_id}")
+    if dest.fingerprint != "placeholder:" + msg.fingerprint:
+        return (f"message {dest.new_msg_id} is not this slot's dummy "
+                f"(fingerprint {dest.fingerprint!r})")
+    if dest.marker_key_prefix != msg.idempotency_key[:16]:
+        return f"placeholder {dest.new_msg_id} marker mismatch"
+    return ""
+
+
+def verify_edited(dest, msg, dest_topic_id) -> str:
+    """'' if dest is exactly the real copy of msg, else reason.
+    Size + fingerprint (name/size/caption/kind-group) + marker +
+    duration: fingerprint deliberately excludes duration, so a
+    duration-lost document edit must be caught here, not ledgered."""
+    if dest is None:
+        return "edited message not found in dest"
+    if dest.dest_topic_id != dest_topic_id:
+        return (f"edited {dest.new_msg_id} in topic "
+                f"{dest.dest_topic_id}, expected {dest_topic_id}")
+    if dest.fingerprint.startswith("placeholder:"):
+        return "still the placeholder dummy (edit did not land)"
+    if dest.fingerprint != msg.fingerprint:
+        return (f"edited fingerprint mismatch for {dest.new_msg_id} "
+                f"(wrong file/caption/name/size/kind)")
+    if msg.size and dest.size != msg.size:
+        return (f"edited size {dest.size} != source {msg.size} "
+                f"(truncated/mismatched upload)")
+    if dest.marker_key_prefix != msg.idempotency_key[:16]:
+        return f"edited {dest.new_msg_id} marker missing/mismatch"
+    if normalize_name(dest.file_name) != normalize_name(msg.file_name):
+        return f"edited file_name {dest.file_name!r} != source"
+    if msg.duration and not dest.duration:
+        return ("edited copy lost duration (landed as plain "
+                "document); park, do not ledger done")
+    return ""
+
+
+@dataclass
+class SlotConfig:
+    shard_count: int = 5
+    max_attempts: int = 3          # definite edit/create failures
+    edit_start_deadline_s: float = 36 * 3600.0   # refuse edit start
+    edit_hard_deadline_s: float = 48 * 3600.0    # Telegram expiry
+    flood_cap_s: float = 2700.0    # cumulative flood per message
+    poll_s: float = 5.0            # creation-turn / barrier polling
+    marker_enabled: bool = True
+
+    def __post_init__(self):
+        if isinstance(self.shard_count, bool) or not (
+                1 <= self.shard_count <= 8):
+            raise ValueError("shard_count must be 1..8")
+        if isinstance(self.max_attempts, bool) or self.max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        for name in ("edit_start_deadline_s", "edit_hard_deadline_s",
+                     "flood_cap_s", "poll_s"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v) or v <= 0:
+                raise ValueError(f"{name} must be finite > 0")
+        if self.edit_start_deadline_s >= self.edit_hard_deadline_s:
+            raise ValueError("edit start deadline must precede hard "
+                             "expiry (upload must not straddle it)")
+
+
+@dataclass
+class SlotResult:
+    batch_id: str = ""
+    shard: int = -1
+    created: int = 0
+    edited: int = 0
+    adopted: int = 0
+    parked_at: object = None
+    reason: str = ""
+    budget_stop: bool = False
+    alarms: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+
+
+class SlotEngine:
+    """One shard's slot work. Ledger + transport are injected; the
+    ledger enforces fencing/turn/order, this class owns Telegram
+    outcome policy (flood/ambiguous/definite) exactly like Engine."""
+
+    def __init__(self, ledger, transport, config=None,
+                 sleeper=time.sleep, clock=time.time):
+        self.ledger, self.transport = ledger, transport
+        self.cfg = config or SlotConfig()
+        self.sleeper, self.clock = sleeper, clock
+
+    # -- helpers ------------------------------------------------------
+    def _flood_gate(self, exc, flood_total, flood_waits, deadline):
+        """Returns (total, waits) after sleeping, or raises
+        DefiniteSendError when flood is malformed/storm/over cap or
+        would burn the wave/edit deadline. Flood never consumes an
+        attempt and never moves a cursor."""
+        if isinstance(exc.seconds, bool) or not isinstance(
+                exc.seconds, (int, float)) \
+                or not math.isfinite(exc.seconds) or exc.seconds < 0:
+            raise DefiniteSendError(
+                f"malformed flood wait {exc.seconds!r}; park")
+        flood_waits += 1
+        flood_total += exc.seconds
+        if flood_waits > 100:
+            raise DefiniteSendError("flood storm (>100 waits); park")
+        if flood_total > self.cfg.flood_cap_s:
+            raise DefiniteSendError(
+                f"cumulative flood {flood_total}s exceeds cap; park")
+        if deadline is not None and self.clock() + exc.seconds > deadline:
+            raise DefiniteSendError(
+                "flood wait would exceed deadline; park for resume")
+        self.sleeper(exc.seconds)
+        return flood_total, flood_waits
+
+    def _search_placeholder(self, dest_topic_id, msg):
+        hits = self.transport.search_dest(
+            dest_topic_id, marker_prefix=msg.idempotency_key[:16])
+        dummies = [h for h in hits
+                   if h.fingerprint == "placeholder:" + msg.fingerprint
+                   and h.dest_topic_id == dest_topic_id]
+        reals = [h for h in hits
+                 if h.fingerprint == msg.fingerprint
+                 and h.dest_topic_id == dest_topic_id]
+        return dummies, reals
+
+    # -- creation -------------------------------------------------------
+    def create_slot(self, slot_claim, dest_topic_id, msg, deadline=None):
+        """Create (or adopt) this shard's dummy for msg. Returns the
+        dummy new_msg_id. Raises DefiniteSendError to park; the
+        caller must not create later slots past a parked create
+        (creation order is destination order)."""
+        row = self.ledger.begin_slot_create(
+            slot_claim, msg, now=self.clock())
+        if row["status"] in ("slot", "done") and row.get("new_msg_id"):
+            return row["new_msg_id"]      # already created (resume)
+        # Prior ambiguous create may have landed: adopt, never post
+        # a second dummy beside it.
+        try:
+            dummies, reals = self._search_placeholder(dest_topic_id, msg)
+        except Exception as e:
+            raise DefiniteSendError(
+                f"placeholder verify search failed ({type(e).__name__}: "
+                f"{e}); park, never blind-create") from None
+        if reals:
+            raise DefiniteSendError(
+                "real copy already in dest for reserved slot; park "
+                "for adopt/repair, do not dummy beside it")
+        if len(dummies) > 1:
+            raise DefiniteSendError(
+                f"{len(dummies)} placeholder dummies for one slot; "
+                "loop alarm, park for repair")
+        if dummies:
+            bad = verify_placeholder(dummies[0], msg, dest_topic_id)
+            if bad:
+                raise DefiniteSendError(bad)
+            self.ledger.confirm_slot_created(
+                slot_claim, msg, dummies[0].new_msg_id, now=self.clock())
+            return dummies[0].new_msg_id
+        text = placeholder_text(msg)
+        flood_total, flood_waits = 0.0, 0
+        while True:
+            self.ledger.heartbeat_slot(
+                slot_claim, self.cfg.flood_cap_s + 3600.0,
+                now=self.clock())
+            try:
+                new_id = self.transport.send_placeholder(
+                    dest_topic_id, msg, text)
+                break
+            except FloodWaitError as e:
+                flood_total, flood_waits = self._flood_gate(
+                    e, flood_total, flood_waits, deadline)
+                continue
+            except AmbiguousSendError:
+                # Dummy may exist. Verify/adopt; if search finds
+                # nothing the outcome is still unproven (indexing
+                # lag), so park instead of posting a second dummy.
+                try:
+                    dummies, _ = self._search_placeholder(
+                        dest_topic_id, msg)
+                except Exception as ve:
+                    raise DefiniteSendError(
+                        f"placeholder create ambiguous and verify "
+                        f"failed ({ve}); park") from None
+                if len(dummies) == 1:
+                    new_id = dummies[0].new_msg_id
+                    break
+                raise DefiniteSendError(
+                    "placeholder create ambiguous, unverified; park "
+                    "(no blind second dummy)") from None
+            except DefiniteSendError:
+                self.ledger.note_slot_attempt(
+                    slot_claim, msg, now=self.clock())
+                raise
+        if isinstance(new_id, bool) or not isinstance(new_id, int) \
+                or new_id <= 0:
+            raise DefiniteSendError(
+                f"malformed placeholder id {new_id!r}; park")
+        dest = self.transport.get_message(new_id)
+        bad = verify_placeholder(dest, msg, dest_topic_id)
+        if bad:
+            # Dummy landed somewhere/wrong shape: ledger it anyway
+            # if it is in the right topic (edit can fix caption),
+            # else park without ledgering a wrong-topic id as slot.
+            if dest is None or dest.dest_topic_id != dest_topic_id:
+                raise DefiniteSendError(
+                    f"post-create verify: {bad}; park")
+        self.ledger.confirm_slot_created(
+            slot_claim, msg, new_id, now=self.clock())
+        return new_id
+
+    # -- edit -----------------------------------------------------------
+    def edit_slot(self, slot_claim, dest_topic_id, msg, row,
+                  deadline=None):
+        """Edit this shard's dummy into the real file and settle
+        done. Returns 'edited' or 'adopted'. Raises
+        DefiniteSendError to park this slot (other slots of this
+        shard may continue: order is already fixed by dummies)."""
+        new_id = row.get("new_msg_id")
+        if not new_id:
+            raise DefiniteSendError("slot row has no dummy id; park")
+        created_at = row.get("slot_created_at")
+        if created_at:
+            age = self.clock() - float(created_at)
+            if age > self.cfg.edit_start_deadline_s:
+                raise DefiniteSendError(
+                    f"slot age {age:.0f}s past edit-start deadline "
+                    f"{self.cfg.edit_start_deadline_s:.0f}s (Telegram "
+                    "edit expiry ~48h); park for rollback decision, "
+                    "do not start an upload that may straddle expiry")
+        dest = self.transport.get_message(new_id)
+        if dest is not None and not verify_edited(dest, msg,
+                                                  dest_topic_id):
+            # Crash/ambiguous edit already landed: adopt, no re-edit.
+            self.ledger.settle_slot_done(
+                slot_claim, msg, new_id, now=self.clock())
+            return "adopted"
+        bad = verify_placeholder(dest, msg, dest_topic_id)
+        if bad:
+            raise DefiniteSendError(f"pre-edit verify: {bad}; park")
+        attempts = int(row.get("attempts") or 0)
+        if attempts >= self.cfg.max_attempts:
+            raise DefiniteSendError(
+                f"slot attempt cap {self.cfg.max_attempts} reached; "
+                "parked for human")
+        caption = msg.caption_with_marker(self.cfg.marker_enabled)
+        flood_total, flood_waits, tries = 0.0, 0, 0
+        while True:
+            tries += 1
+            self.ledger.heartbeat_slot(
+                slot_claim, self.cfg.flood_cap_s + 3600.0,
+                now=self.clock())
+            try:
+                self.transport.edit_placeholder(
+                    dest_topic_id, new_id, msg, caption)
+            except FloodWaitError as e:
+                flood_total, flood_waits = self._flood_gate(
+                    e, flood_total, flood_waits, deadline)
+                continue
+            except AmbiguousSendError:
+                # Same message id: verify, then retry is safe (edit
+                # cannot duplicate a message). Still-dummy = edit
+                # did not land; real = adopt; anything else parks.
+                dest = self.transport.get_message(new_id)
+                if dest is not None and not verify_edited(
+                        dest, msg, dest_topic_id):
+                    self.ledger.settle_slot_done(
+                        slot_claim, msg, new_id, now=self.clock())
+                    return "adopted"
+                if verify_placeholder(dest, msg, dest_topic_id):
+                    raise DefiniteSendError(
+                        "edit ambiguous and dest is neither dummy "
+                        "nor verified real copy; park") from None
+                if tries >= self.cfg.max_attempts:
+                    raise DefiniteSendError(
+                        "edit ambiguous repeatedly, still dummy; "
+                        "park for resume") from None
+                continue
+            except DefiniteSendError as e:
+                # Author-required / edit-expired / media-invalid:
+                # definite, consumes an attempt, parks. Retrying a
+                # wrong-author edit can never succeed.
+                self.ledger.note_slot_attempt(
+                    slot_claim, msg, now=self.clock())
+                raise
+            break
+        dest = self.transport.get_message(new_id)
+        bad = verify_edited(dest, msg, dest_topic_id)
+        if bad:
+            if not verify_placeholder(dest, msg, dest_topic_id):
+                raise DefiniteSendError(
+                    "edit returned ok but dest still dummy; park "
+                    "for resume (no blind re-edit loop)")
+            raise DefiniteSendError(
+                f"post-edit verify: {bad}; park, do not ledger done")
+        self.ledger.settle_slot_done(
+            slot_claim, msg, new_id, now=self.clock())
+        return "edited"
+
+    # -- one shard's whole batch -----------------------------------------
+    def work_shard(self, slot_claim, dest_topic_id, msgs_by_id,
+                   deadline=None):
+        """Create this shard's dummies in turn order, barrier until
+        every slot in the batch is created, then edit own slots in
+        source order. A parked create stops creation (order); a
+        parked edit does not stop other edits (order already fixed)
+        but is reported. Budget stop is clean resume, not a park."""
+        result = SlotResult(batch_id=slot_claim.batch_id,
+                            shard=slot_claim.shard)
+        while True:
+            rows = self.ledger.slot_rows(slot_claim.batch_id)
+            own = [r for r in rows
+                   if r.get("slot_shard") == slot_claim.shard]
+            pending_create = [r for r in own
+                              if r["status"] == "slot_reserved"]
+            if not pending_create:
+                break
+            if deadline is not None and self.clock() >= deadline:
+                result.budget_stop = True
+                result.reason = "wave budget during slot creation"
+                return result
+            nxt = pending_create[0]
+            earlier = [r for r in rows
+                       if r["old_msg_id"] < nxt["old_msg_id"]
+                       and r["status"] == "slot_reserved"]
+            if earlier:
+                if any(r.get("park_reason") for r in earlier):
+                    result.parked_at = earlier[0]["old_msg_id"]
+                    result.reason = ("earlier slot create parked; "
+                                     "creation order held, aborting "
+                                     "this shard's wait")
+                    return result
+                # Another shard's turn. Poll; its create is a tiny
+                # dummy send, so this wait is seconds, not minutes.
+                self.sleeper(self.cfg.poll_s)
+                continue
+            msg = msgs_by_id.get(nxt["old_msg_id"])
+            if msg is None:
+                result.parked_at = nxt["old_msg_id"]
+                result.reason = "source message not fetched for slot"
+                return result
+            try:
+                self.create_slot(slot_claim, dest_topic_id, msg,
+                                 deadline=deadline)
+                result.created += 1
+            except (DefiniteSendError, LeaseLost) as e:
+                result.parked_at = nxt["old_msg_id"]
+                result.reason = f"{type(e).__name__}: {e}"
+                self._park_quiet(slot_claim, msg, result.reason)
+                return result
+        # Barrier: edits may start before other shards finish
+        # creating (dummy order is already fixed for created slots),
+        # but waiting for the full batch proves the whole range is
+        # order-locked before real bytes land, and surfaces a stuck
+        # creator while rollback is still cheap. Bounded by deadline.
+        while True:
+            rows = self.ledger.slot_rows(slot_claim.batch_id)
+            if all(r["status"] in ("slot", "done") for r in rows):
+                break
+            stuck = [r for r in rows
+                     if r["status"] == "slot_reserved"
+                     and r.get("park_reason")]
+            if stuck:
+                result.parked_at = stuck[0]["old_msg_id"]
+                result.reason = ("slot creation parked in another "
+                                 "shard; barrier abort, rollback or "
+                                 "resume creator first")
+                return result
+            if deadline is not None and self.clock() >= deadline:
+                result.budget_stop = True
+                result.reason = "wave budget at creation barrier"
+                return result
+            self.sleeper(self.cfg.poll_s)
+        for row in [r for r in rows
+                    if r.get("slot_shard") == slot_claim.shard
+                    and r["status"] == "slot"]:
+            if deadline is not None and self.clock() >= deadline:
+                result.budget_stop = True
+                result.reason = "wave budget during slot edits"
+                return result
+            msg = msgs_by_id.get(row["old_msg_id"])
+            if msg is None:
+                result.parked_at = row["old_msg_id"]
+                result.reason = "source message not fetched for slot"
+                continue
+            try:
+                outcome = self.edit_slot(
+                    slot_claim, dest_topic_id, msg, row,
+                    deadline=deadline)
+                if outcome == "adopted":
+                    result.adopted += 1
+                else:
+                    result.edited += 1
+            except (DefiniteSendError, LeaseLost) as e:
+                if result.parked_at is None:
+                    result.parked_at = row["old_msg_id"]
+                    result.reason = f"{type(e).__name__}: {e}"
+                self._park_quiet(slot_claim, msg, str(e))
+        self.ledger.complete_slot_batch(slot_claim.batch_id,
+                                        now=self.clock())
+        return result
+
+    def _park_quiet(self, slot_claim, msg, reason):
+        try:
+            self.ledger.park_slot(slot_claim, msg, reason=reason,
+                                  now=self.clock())
+        except Exception:
+            pass  # fencing loss already reported via result

@@ -1,0 +1,481 @@
+"""Placeholder-slot multi-shard append tests. Fake transport +
+sqlite ledger + Turso fake pipeline. No network/Telegram/Turso.
+
+Run: cd deploy && PYTHONPATH=src python3 -m unittest discover \
+       -s tests -p 'test_slots.py' -v
+"""
+import os
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+from gori_fixed.ledger import Ledger
+from gori_fixed.models import (AmbiguousSendError, DefiniteSendError,
+                               DestMessage, FencingError, FloodWaitError,
+                               HeadOfLineError, SourceMessage)
+from gori_fixed.slots import (SlotConfig, SlotEngine, placeholder_text,
+                              slot_ineligible_reason, verify_edited)
+
+DEPLOY = Path(__file__).resolve().parent.parent
+TOPIC, DEST = 61731, 4137
+
+
+def msg(old, size=1000, **kw):
+    return SourceMessage(topic_root=TOPIC, old_msg_id=old,
+                         file_name=f"lec{old}.mp4", size=size,
+                         duration=60, caption=f"Lecture {old}",
+                         media_kind="video", mime="video/mp4", **kw)
+
+
+class FakeTransport:
+    """In-memory dest. Author = shard that created the dummy; edit
+    by another author raises author-required like Telegram."""
+
+    def __init__(self, author=0):
+        self.author = author
+        self.dest = {}          # new_id -> DestMessage
+        self.next_id = 9000
+        self.created_order = []
+        self.edited = []
+        self.edit_script = []   # exceptions to raise on edit
+        self.create_script = []
+
+    def _dummy(self, m, new_id):
+        return DestMessage(
+            new_msg_id=new_id, dest_topic_id=DEST,
+            fingerprint="placeholder:" + m.fingerprint,
+            caption=placeholder_text(m),
+            file_name=f"placeholder-{m.old_msg_id}.txt", size=0,
+            kind="placeholder", author_id=100 + self.author)
+
+    def send_placeholder(self, dest_topic_id, m, text):
+        if self.create_script:
+            exc = self.create_script.pop(0)
+            if isinstance(exc, AmbiguousSendError):
+                # landed but response lost
+                self.next_id += 1
+                self.dest[self.next_id] = self._dummy(m, self.next_id)
+                self.created_order.append(m.old_msg_id)
+            raise exc
+        self.next_id += 1
+        self.dest[self.next_id] = self._dummy(m, self.next_id)
+        self.created_order.append(m.old_msg_id)
+        return self.next_id
+
+    def edit_placeholder(self, dest_topic_id, new_id, m, caption):
+        if self.edit_script:
+            exc = self.edit_script.pop(0)
+            if isinstance(exc, AmbiguousSendError):
+                self._apply_edit(new_id, m, caption)
+            raise exc
+        self._apply_edit(new_id, m, caption)
+        return new_id
+
+    def _apply_edit(self, new_id, m, caption):
+        cur = self.dest[new_id]
+        if cur.author_id != 100 + self.author:
+            raise DefiniteSendError(
+                "MESSAGE_AUTHOR_REQUIRED",
+                meta={"phase": "edit_message"})
+        self.dest[new_id] = DestMessage(
+            new_msg_id=new_id, dest_topic_id=DEST,
+            fingerprint=m.fingerprint, caption=caption,
+            file_name=m.file_name, size=m.size, duration=m.duration,
+            kind="video", author_id=cur.author_id)
+        self.edited.append(m.old_msg_id)
+
+    def get_message(self, new_id):
+        return self.dest.get(new_id)
+
+    def search_dest(self, dest_topic_id, fingerprint="",
+                    marker_prefix=""):
+        return [d for d in self.dest.values()
+                if d.dest_topic_id == dest_topic_id
+                and (not marker_prefix
+                     or d.marker_key_prefix == marker_prefix)]
+
+    def delete_messages(self, dest_topic_id, ids):
+        gone = []
+        for i in ids:
+            if self.dest.pop(i, None) is not None:
+                gone.append(i)
+        return {"confirmed_gone": gone}
+
+
+def setup_ledger(n=10, start=100):
+    ledger = Ledger()
+    ledger.upsert_topic(TOPIC, "Pratham", closed=True, allowed=True,
+                        top_msg=start + n + 50)
+    ledger.set_dest_mapping(TOPIC, DEST)
+    claim = ledger.claim(TOPIC, "coord", 3600, 2700, now=1000.0)
+    msgs = [msg(start + i) for i in range(n)]
+    ledger.register_manifest(claim, msgs, now=1000.0)
+    for m in msgs:
+        ledger.begin_intent(claim, m, now=1000.0)
+    info = ledger.reserve_slot_batch(claim, "pilot10-a", msgs,
+                                     shard_count=5, now=1001.0)
+    ledger.release(claim, flush_confirmed=True, now=1002.0)
+    return ledger, msgs, info
+
+
+class SlotLedgerTest(unittest.TestCase):
+    def test_reserve_assigns_round_robin_and_blocks_normal_claim(self):
+        ledger, msgs, info = setup_ledger()
+        rows = ledger.slot_rows("pilot10-a")
+        self.assertEqual([r["slot_shard"] for r in rows],
+                         [0, 1, 2, 3, 4, 0, 1, 2, 3, 4])
+        self.assertTrue(all(r["status"] == "slot_reserved"
+                            and r["placeholder"] == 1
+                            and r["kind"] == "placeholder"
+                            for r in rows))
+        # Normal append wave cannot race the slot batch.
+        self.assertIsNone(ledger.claim(TOPIC, "wave", 3600, 2700,
+                                       now=1003.0))
+        # Cursor did not jump unsettled slots.
+        self.assertEqual(ledger.topic(TOPIC)["cursor"], 0)
+
+    def test_reserve_refuses_ineligible_and_second_batch(self):
+        ledger = Ledger()
+        ledger.upsert_topic(TOPIC, "P", closed=True, allowed=True)
+        ledger.set_dest_mapping(TOPIC, DEST)
+        claim = ledger.claim(TOPIC, "c", 3600, 2700, now=1.0)
+        album = msg(100, grouped_id=7)
+        ledger.register_manifest(claim, [album], now=1.0)
+        ledger.begin_intent(claim, album, now=1.0)
+        with self.assertRaises(ValueError):
+            ledger.reserve_slot_batch(claim, "b1", [album], now=2.0)
+        self.assertIn("album", slot_ineligible_reason(album))
+        self.assertIn("photo", slot_ineligible_reason(
+            SourceMessage(TOPIC, 1, file_name="x.jpg", size=5,
+                          media_kind="photo")))
+
+    def test_turn_gate_and_shard_fencing(self):
+        ledger, msgs, _ = setup_ledger()
+        sc1 = ledger.claim_slot_shard("pilot10-a", 1, "w1", 3600,
+                                      2700, now=1010.0)
+        self.assertIsNotNone(sc1)
+        # Second claim same shard while lease live: refused.
+        self.assertIsNone(ledger.claim_slot_shard(
+            "pilot10-a", 1, "w1b", 3600, 2700, now=1011.0))
+        # Shard 1's first slot is old 101, but 100 not created yet.
+        with self.assertRaises(HeadOfLineError):
+            ledger.begin_slot_create(sc1, msgs[1], now=1012.0)
+        # Wrong shard for a row: fencing error (author rule).
+        with self.assertRaises(FencingError):
+            ledger.begin_slot_create(sc1, msgs[0], now=1012.0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=1010.0)
+        ledger.begin_slot_create(sc0, msgs[0], now=1013.0)
+        ledger.confirm_slot_created(sc0, msgs[0], 9001, now=1014.0)
+        # Now shard 1's turn opens.
+        ledger.begin_slot_create(sc1, msgs[1], now=1015.0)
+
+    def test_out_of_order_settle_cursor_is_prefix_only(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        claims = {}
+        for shard in range(5):
+            claims[shard] = ledger.claim_slot_shard(
+                "pilot10-a", shard, f"w{shard}", 3600, 2700,
+                now=1010.0)
+            ledger.confirm_slot_created(
+                claims[shard], msgs[shard], 9001 + shard, now=1011.0)
+        # Settle shard 4 (old 104) first: cursor must not jump.
+        ledger.settle_slot_done(claims[4], msgs[4], 9005, now=1012.0)
+        self.assertEqual(ledger.topic(TOPIC)["cursor"], 0)
+        ledger.settle_slot_done(claims[0], msgs[0], 9001, now=1013.0)
+        self.assertEqual(ledger.topic(TOPIC)["cursor"], 100)
+        for shard in (1, 2, 3):
+            ledger.settle_slot_done(claims[shard], msgs[shard],
+                                    9001 + shard, now=1014.0)
+        self.assertEqual(ledger.topic(TOPIC)["cursor"], 104)
+        self.assertEqual(ledger.complete_slot_batch(
+            "pilot10-a", now=1015.0), "complete")
+        # Normal claim works again after completion.
+        self.assertIsNotNone(ledger.claim(TOPIC, "wave", 3600, 2700,
+                                          now=1016.0))
+
+    def test_settle_requires_same_dummy_id(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=1010.0)
+        ledger.confirm_slot_created(sc0, msgs[0], 9001, now=1011.0)
+        with self.assertRaises(HeadOfLineError):
+            ledger.settle_slot_done(sc0, msgs[0], 9999, now=1012.0)
+
+    def test_revert_rollback_to_pending(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=1010.0)
+        ledger.confirm_slot_created(sc0, msgs[0], 9001, now=1011.0)
+        ledger.revert_slot_row(sc0, msgs[0], now=1012.0)
+        row = ledger.upload(TOPIC, 100)
+        self.assertEqual(row["status"], "pending")
+        self.assertIsNone(row["new_msg_id"])
+        self.assertEqual(row["placeholder"], 0)
+
+
+class SlotEngineTest(unittest.TestCase):
+    def _run_all_shards(self, ledger, msgs, transports):
+        # Interleave shard work like concurrent jobs: creation turns
+        # force order; run work_shard per shard sequentially with a
+        # poll sleeper that lets earlier shards create first. To
+        # simulate concurrency simply create in order via engines,
+        # then edit per shard.
+        results = []
+        claims = [ledger.claim_slot_shard("pilot10-a", s, f"w{s}",
+                                          3600, 2700, now=2000.0)
+                  for s in range(5)]
+        engines = [SlotEngine(ledger, transports[s],
+                              SlotConfig(poll_s=0.01),
+                              sleeper=lambda _: None,
+                              clock=lambda: 2000.0) for s in range(5)]
+        # Creation in source order, each by its assigned shard.
+        for i, m in enumerate(msgs):
+            engines[i % 5].create_slot(claims[i % 5], DEST, m)
+        for s in range(5):
+            rows = [r for r in ledger.slot_rows("pilot10-a")
+                    if r["slot_shard"] == s]
+            for row in rows:
+                m = msgs[row["old_msg_id"] - 100]
+                outcome = engines[s].edit_slot(
+                    claims[s], DEST, m, row)
+                results.append(outcome)
+        return results
+
+    def test_full_batch_order_preserved_done(self):
+        ledger, msgs, _ = setup_ledger()
+        # One shared dest, author per shard via separate transports
+        # sharing state: use one transport, flip author per edit is
+        # wrong; instead share dest dict across transports.
+        transports = [FakeTransport(author=s) for s in range(5)]
+        shared = {}
+        for t in transports:
+            t.dest = shared
+        # next_id must be shared too: patch via counter object
+        counter = [9000]
+        for t in transports:
+            orig = t.send_placeholder
+            def make(orig, t):
+                def send(dest_topic_id, m, text):
+                    counter[0] += 1
+                    t.dest[counter[0]] = t._dummy(m, counter[0])
+                    t.created_order.append(m.old_msg_id)
+                    return counter[0]
+                return send
+            t.send_placeholder = make(orig, t)
+        outcomes = self._run_all_shards(ledger, msgs, transports)
+        self.assertEqual(outcomes, ["edited"] * 10)
+        rows = ledger.slot_rows("pilot10-a")
+        self.assertTrue(all(r["status"] == "done"
+                            and r["placeholder"] == 0 for r in rows))
+        # Dest order == source order by new_msg_id.
+        self.assertEqual([r["old_msg_id"] for r in sorted(
+            rows, key=lambda r: r["new_msg_id"])],
+            [m.old_msg_id for m in msgs])
+        for r in rows:
+            m = msgs[r["old_msg_id"] - 100]
+            self.assertEqual(verify_edited(
+                shared[r["new_msg_id"]], m, DEST), "")
+
+    def test_ambiguous_create_adopts_no_second_dummy(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        t.create_script = [AmbiguousSendError("lost")]
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=lambda _: None)
+        new_id = eng.create_slot(sc0, DEST, msgs[0])
+        self.assertEqual(len(t.dest), 1)
+        self.assertEqual(ledger.upload(TOPIC, 100)["new_msg_id"],
+                         new_id)
+
+    def test_ambiguous_edit_adopts_and_flood_retries(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=lambda _: None)
+        eng.create_slot(sc0, DEST, msgs[0])
+        row = ledger.slot_rows("pilot10-a")[0]
+        t.edit_script = [FloodWaitError(5), AmbiguousSendError("lost")]
+        outcome = eng.edit_slot(sc0, DEST, msgs[0], row)
+        self.assertEqual(outcome, "adopted")
+        self.assertEqual(ledger.upload(TOPIC, 100)["status"], "done")
+        self.assertEqual(len(t.dest), 1)  # never duplicated
+
+    def test_wrong_author_edit_parks_definite(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        t0, t1 = FakeTransport(author=0), FakeTransport(author=1)
+        t1.dest = t0.dest
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        eng0 = SlotEngine(ledger, t0, clock=lambda: 2000.0,
+                          sleeper=lambda _: None)
+        eng0.create_slot(sc0, DEST, msgs[0])
+        row = ledger.slot_rows("pilot10-a")[0]
+        eng1 = SlotEngine(ledger, t1, clock=lambda: 2000.0,
+                          sleeper=lambda _: None)
+        with self.assertRaises(DefiniteSendError):
+            eng1.edit_slot(sc0, DEST, msgs[0], row)
+        self.assertEqual(ledger.upload(TOPIC, 100)["status"], "slot")
+        self.assertEqual(ledger.upload(TOPIC, 100)["attempts"], 1)
+
+    def test_edit_start_deadline_refuses_old_slot(self):
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=lambda _: None)
+        eng.create_slot(sc0, DEST, msgs[0])
+        row = dict(ledger.slot_rows("pilot10-a")[0])
+        row["slot_created_at"] = 2000.0 - 37 * 3600
+        with self.assertRaises(DefiniteSendError) as ctx:
+            eng.edit_slot(sc0, DEST, msgs[0], row)
+        self.assertIn("expiry", str(ctx.exception))
+        self.assertEqual(t.edited, [])
+
+    def test_placeholder_text_within_caption_limit(self):
+        m = SourceMessage(TOPIC, 5, file_name="x" * 200 + ".mp4",
+                          size=123, caption="c" * 900,
+                          media_kind="video")
+        text = placeholder_text(m)
+        self.assertLessEqual(len(text), 1024)
+        self.assertTrue(text.startswith("[placeholder]"))
+        self.assertIn(m.marker, text)
+        self.assertIn("[gori:fp:", text)
+
+
+class SlotCliGateTest(unittest.TestCase):
+    def test_validate_args_slot_gates(self):
+        from gori_deploy.cli import build_parser, validate_args
+        base = ["--shard", "0", "--topic", "61731", "--pilot", "10",
+                "--slot-phase", "work", "--slot-batch-id", "pilot10-a"]
+        self.assertEqual(validate_args(
+            build_parser().parse_args(base)), "")
+        for bad in (["--shard", "manual"], ["--pilot", "51"],
+                    ["--pilot", "0"], ["--slot-batch-id", "../x"]):
+            args = list(base)
+            for i in range(0, len(bad), 2):
+                args[args.index(bad[i]) + 1] = bad[i + 1]
+            self.assertNotEqual(validate_args(
+                build_parser().parse_args(args)), "", bad)
+
+    def test_execute_slot_requires_env_gate(self):
+        from gori_deploy.cli import build_parser, execute
+        args = build_parser().parse_args(
+            ["--shard", "0", "--topic", "61731", "--pilot", "10",
+             "--slot-phase", "work", "--slot-batch-id", "pilot10-a",
+             "--execute"])
+        env = {"GORI_EXECUTE_CONFIRM": "1",
+               "TELEGRAM_SESSION": "x", "TELEGRAM_API_ID": "1",
+               "TELEGRAM_API_HASH": "x", "OLD_CHAT_ID": "-1",
+               "NEW_CHAT_ID": "-2", "TURSO_URL": "https://x",
+               "TURSO_DB_TOKEN": "x", "EXPECTED_DB_EPOCH": "e1"}
+
+        class FakeLedger:
+            def assert_epoch(self, epoch):
+                pass
+            def topic(self, topic_root):
+                return {"topic_root": topic_root, "closed": 1,
+                        "allowed": 1, "dest_topic_id": DEST}
+
+        class FakeTransport2:
+            def connect(self):
+                pass
+            def close(self):
+                pass
+        # No GORI_SLOT_MODE -> config refusal, nothing runs.
+        self.assertEqual(execute(args, env=env, ledger=FakeLedger(),
+                                 transport=FakeTransport2()), 4)
+
+
+class SlotWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.yaml = (DEPLOY / ".github" / "workflows"
+                    / "append-pratham-slots.yml").read_text()
+
+    def test_dispatch_only_dry_default_session_isolation(self):
+        y = self.yaml
+        self.assertIn("workflow_dispatch:", y)
+        for banned in ("schedule:", "repository_dispatch:",
+                       "pull_request:", "upload-artifact"):
+            self.assertNotIn(banned, y)
+        self.assertIn('default: true', y)  # dry_run
+        self.assertIn("APPEND-PRATHAM-SLOTS", y)
+        self.assertIn("GORI_SLOT_MODE=1", y)
+        for shard in range(5):
+            self.assertIn(f"secrets.TELEGRAM_SESSION_{shard}", y)
+            self.assertIn(f"group: gori2-shard-{shard}", y)
+        # Each job block references exactly one shard session.
+        for block in re.split(r"\n  slots-", y)[1:]:
+            sessions = set(re.findall(
+                r"secrets\.TELEGRAM_SESSION_(\d)", block))
+            self.assertEqual(len(sessions), 1, block[:80])
+
+    def test_validate_shell_fails_closed(self):
+        blocks = re.findall(r"run: \|\n((?:          .*\n)+)",
+                            self.yaml)
+        validate = [b for b in blocks if "APPEND-PRATHAM-SLOTS" in b]
+        self.assertTrue(validate)
+        script = "\n".join(line[10:] for line in
+                           validate[0].splitlines())
+        env = dict(os.environ, CONFIRM_RAW="wrong", DRY_RUN_RAW="true",
+                   PHASE_RAW="work", BATCH_RAW="pilot10-a",
+                   PILOT_RAW="10", EXPECTED_DB_EPOCH="")
+        proc = subprocess.run(["bash", "-c", script], env=env,
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+
+
+class SlotTursoTest(unittest.TestCase):
+    def test_turso_slot_round_trip(self):
+        from test_turso_ledger import FakePipeline
+        from gori_deploy.turso_ledger import (TursoClient, TursoLedger,
+                                              apply_migration)
+        fake = FakePipeline()
+        client = TursoClient("https://fake.invalid", token="t",
+                             http_post=fake, sleep=lambda s: None)
+        db = fake.db
+        db.execute("INSERT INTO topics VALUES "
+                   "(100, 'Pratham', 4137, NULL, NULL, 1, 0, 0, 0, 200)")
+        for old in range(11, 16):
+            db.execute(
+                "INSERT INTO uploads (topic_root, old_msg_id, status) "
+                "VALUES (100, ?, 'pending')", (old,))
+        apply_migration(client)
+        ledger = TursoLedger(client)
+        claim = ledger.claim(100, "coord", 3600, 2700, now=1000.0)
+        self.assertIsNotNone(claim)
+        msgs = [SourceMessage(100, old, file_name=f"l{old}.mp4",
+                              size=10, duration=5, caption="c",
+                              media_kind="video")
+                for old in range(11, 16)]
+        ledger.register_manifest(claim, msgs, now=1000.0)
+        for m in msgs:
+            ledger.begin_intent(claim, m, now=1000.0)
+        info = ledger.reserve_slot_batch(claim, "pilot5-a", msgs,
+                                         shard_count=5, now=1001.0)
+        self.assertEqual(info["count"], 5)
+        ledger.release(claim, flush_confirmed=True, now=1002.0)
+        # Normal claim blocked by slot rows; pending_uploads hides them.
+        self.assertIsNone(ledger.claim(100, "wave", 3600, 2700,
+                                       now=1003.0))
+        self.assertEqual(ledger.pending_uploads(100, limit=10), [])
+        sc = ledger.claim_slot_shard("pilot5-a", 0, "w0", 3600, 2700,
+                                     now=1010.0)
+        self.assertIsNotNone(sc)
+        ledger.begin_slot_create(sc, msgs[0], now=1011.0)
+        ledger.confirm_slot_created(sc, msgs[0], 9001, now=1012.0)
+        ledger.settle_slot_done(sc, msgs[0], 9001, now=1013.0)
+        rows = ledger.slot_rows("pilot5-a")
+        self.assertEqual(rows[0]["status"], "done")
+        self.assertEqual(ledger.topic(100)["cursor"], 11)
+
+
+if __name__ == "__main__":
+    unittest.main()

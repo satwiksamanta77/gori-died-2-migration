@@ -170,6 +170,12 @@ def build_parser():
                    help="operator-approved placeholder for this exact "
                         "old_msg_id only (undownloadable source; "
                         "requires --topic and --pilot)")
+    p.add_argument("--slot-phase", default="",
+                   choices=("", "reserve", "work", "rollback"),
+                   help="placeholder-slot phase (default off; requires "
+                        "GORI_SLOT_MODE=1, --topic, --pilot, shard 0-4)")
+    p.add_argument("--slot-batch-id", default="",
+                   help="slot batch id (required with --slot-phase)")
     p.add_argument("--plan-json", default="",
                    help="dry-run plan file (list of topic dicts)")
     p.add_argument("--session-env", default="TELEGRAM_SESSION",
@@ -205,6 +211,18 @@ def validate_args(args):
                or any(i <= 0 for i in ph)):
         return ("--placeholder-head requires --topic, --pilot >= 1 "
                 "and positive old_msg_ids")
+    slot_phase = getattr(args, "slot_phase", "") or ""
+    if slot_phase:
+        from gori_fixed.slots import valid_batch_id
+        if args.shard not in ("0", "1", "2", "3", "4"):
+            return "--slot-phase requires --shard 0-4 (one session)"
+        if not args.topic or not args.pilot or args.pilot > 50:
+            return ("--slot-phase requires --topic and --pilot 1..50 "
+                    "(batch must finish edits inside 48h expiry)")
+        if not valid_batch_id(getattr(args, "slot_batch_id", "")):
+            return "--slot-phase requires a valid --slot-batch-id"
+        if getattr(args, "placeholder_head", None):
+            return "--slot-phase cannot combine with --placeholder-head"
     if getattr(args, "discover_plan", "") and args.execute:
         return "--discover-plan is plan-only and cannot combine with --execute"
     return ""
@@ -238,6 +256,15 @@ def dry_run(args):
             pending=t["pending"], first_old_msg_id=first,
             last_old_msg_id=t.get("last_old_msg_id"),
             cursor=t.get("cursor"), note=t.get("note", ""))
+    if getattr(args, "slot_phase", ""):
+        log("dry_run_slot", phase=args.slot_phase,
+            batch_id=args.slot_batch_id, shard=args.shard,
+            topic=args.topic, pilot=args.pilot, sends=0, writes=0)
+        print(f"DRY-RUN SLOT: phase={args.slot_phase} "
+              f"batch={args.slot_batch_id} shard={args.shard} "
+              f"topic={args.topic} pilot={args.pilot}. "
+              "No sends, no writes, no session used.")
+        return 0
     print(f"DRY-RUN: shard={args.shard} session_env={args.session_env} "
           f"topics={len(plan)} pending={total} would_process={shown} "
           f"(pilot={args.pilot or 'all'}, batch={args.batch_size}). "
@@ -482,6 +509,15 @@ def execute(args, env=None, ledger=None, transport=None):
             _close_transport(transport)
             return 2
     try:
+        if getattr(args, "slot_phase", ""):
+            if env.get("GORI_SLOT_MODE") != "1":
+                log("config_error",
+                    error="slot phase requires GORI_SLOT_MODE=1 "
+                          "(default off)")
+                return 4
+            from .slot_cli import execute_slots
+            return execute_slots(args, ledger, transport,
+                                 topic_entries, expected_epoch, log)
         return _execute_connected(args, ledger, transport,
                                   topic_entries, expected_epoch)
     finally:

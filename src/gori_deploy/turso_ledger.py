@@ -118,7 +118,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
-from gori_fixed.models import Claim, FencingError, HeadOfLineError, SourceMessage
+from gori_fixed.models import (Claim, FencingError, HeadOfLineError,
+                               LeaseLost, SlotClaim, SourceMessage)
 
 SETTLED = ("done", "dead", "skipped")
 WRITABLE_SETTLED = ("done", "dead")
@@ -762,6 +763,11 @@ class TursoLedger:
         # claim returns no row): an ambiguous drop reconciles by
         # re-read -- claimed_by/claimed_at/lease exactly ours means
         # we hold it and the fencing token is recovered from the row.
+        if self._one(
+                "SELECT 1 AS x FROM uploads WHERE topic_root=? AND "
+                "status IN ('slot', 'slot_reserved') LIMIT 1",
+                (topic_root,)):
+            return None  # slot batch active: normal wave must not race
         expires = now + lease_seconds
         saw_ambiguous = False
         for _attempt in range(10):
@@ -874,6 +880,11 @@ class TursoLedger:
                 f"SELECT {_UPLOAD_COLS} FROM uploads "
                 "WHERE topic_root=? AND old_msg_id=?",
                 (msg.topic_root, msg.old_msg_id)).one()
+            if check is not None and check["status"] in (
+                    "slot", "slot_reserved"):
+                raise HeadOfLineError(
+                    f"old_msg_id={msg.old_msg_id} is in a placeholder "
+                    "slot batch; normal send refused")
             if check is not None and check["fingerprint"] not in (
                     "", None, msg.fingerprint):
                 raise HeadOfLineError(
@@ -914,7 +925,7 @@ class TursoLedger:
             "UPDATE uploads SET status='sent_unverified', "
             "attempts=attempts+1, updated_at=? "
             "WHERE topic_root=? AND old_msg_id=? "
-            "AND status NOT IN ('done', 'dead', 'skipped')",
+            "AND status NOT IN ('done', 'dead', 'skipped', 'slot', 'slot_reserved')",
             lambda now: (now, msg.topic_root, msg.old_msg_id), now)
 
     def note_attempt(self, claim, msg, now=None):
@@ -939,7 +950,7 @@ class TursoLedger:
                 "UPDATE uploads SET status='parked', park_reason=?, "
                 "retry_after=?, updated_at=? WHERE topic_root=? "
                 "AND old_msg_id=? "
-                "AND status NOT IN ('done', 'dead', 'skipped')",
+                "AND status NOT IN ('done', 'dead', 'skipped', 'slot', 'slot_reserved')",
                 (str(reason)[:500], retry_after, now,
                  msg.topic_root, msg.old_msg_id), idempotent=True)
             # park_count increments only when the park target/reason
@@ -1421,7 +1432,7 @@ class TursoLedger:
                     "worker_id=excluded.worker_id, "
                     "fencing_token=excluded.fencing_token, "
                     "updated_at=excluded.updated_at "
-                    "WHERE uploads.status NOT IN ('done', 'dead', 'skipped') "
+                    "WHERE uploads.status NOT IN ('done', 'dead', 'skipped', 'slot', 'slot_reserved') "
                     "RETURNING old_msg_id", tuple(args)))
             settled = 0
             if upserts:
@@ -1522,7 +1533,8 @@ class TursoLedger:
         sql = ("SELECT old_msg_id, status, attempts, placeholder, "
                "new_msg_id, park_reason, retry_after FROM uploads "
                "WHERE topic_root=? AND status IN ('intent', "
-               "'sent_unverified', 'parked', 'pending', 'failed') "
+               "'sent_unverified', 'parked', 'pending', 'failed', "
+               "'slot', 'slot_reserved') "
                "ORDER BY old_msg_id")
         args = [topic_root]
         if limit is not None:
@@ -1531,6 +1543,422 @@ class TursoLedger:
         pending = self.client.execute(sql, tuple(args)).rows
         return {"cursor": t["cursor"] if t else 0, "pending": pending,
                 "status": t["status"] if t else None}
+
+    # -- placeholder slots (multi-shard append, default off) -------------
+    # Slot DDL runs ONLY from slot methods (operator-gated slot mode):
+    # normal waves never reference slot tables/columns, so pushing
+    # this code cannot break a running append wave against a DB that
+    # has not had the slot schema ensured yet. The one normal-path
+    # guard (claim refuses a topic with slot rows) reads only the
+    # pre-existing uploads.status column.
+    _SLOT_COLS = ("old_msg_id, status, attempts, placeholder, "
+                  "new_msg_id, fingerprint, slot_batch_id, slot_shard, "
+                  "slot_created_at, park_reason, retry_after")
+
+    def ensure_slot_schema(self):
+        cols = {r["name"] for r in self.client.execute(
+            "PRAGMA table_info(uploads)").rows}
+        for col, ddl in (("slot_batch_id", "TEXT"),
+                         ("slot_shard", "INTEGER"),
+                         ("slot_created_at", "REAL")):
+            if col not in cols:
+                self.client.execute(
+                    f"ALTER TABLE uploads ADD COLUMN {col} {ddl}",
+                    idempotent=False)
+        self.client.execute(
+            "CREATE TABLE IF NOT EXISTS slot_batches ("
+            "batch_id TEXT PRIMARY KEY, topic_root INTEGER NOT NULL, "
+            "first_old_msg_id INTEGER NOT NULL, "
+            "last_old_msg_id INTEGER NOT NULL, "
+            "shard_count INTEGER NOT NULL, "
+            "state TEXT NOT NULL DEFAULT 'reserved', "
+            "created_at REAL NOT NULL DEFAULT 0, "
+            "updated_at REAL NOT NULL DEFAULT 0)", idempotent=True)
+        self.client.execute(
+            "CREATE TABLE IF NOT EXISTS slot_claims ("
+            "batch_id TEXT NOT NULL, shard INTEGER NOT NULL, "
+            "worker_id TEXT, fencing_token INTEGER NOT NULL DEFAULT 0, "
+            "lease_expires_at REAL, PRIMARY KEY (batch_id, shard))",
+            idempotent=True)
+
+    def _assert_slot_fencing(self, s, slot_claim, now):
+        rows = s.execute_many([
+            ("SELECT * FROM slot_claims WHERE batch_id=? AND shard=?",
+             (slot_claim.batch_id, slot_claim.shard)),
+            ("SELECT * FROM slot_batches WHERE batch_id=?",
+             (slot_claim.batch_id,))])
+        r, b = rows[0].one(), rows[1].one()
+        if (not r or not b or b["state"] not in ("reserved", "active")
+                or r["worker_id"] != slot_claim.worker_id
+                or r["fencing_token"] != slot_claim.fencing_token
+                or not r["lease_expires_at"]
+                or r["lease_expires_at"] <= now):
+            raise FencingError(
+                f"stale slot claim batch={slot_claim.batch_id} "
+                f"shard={slot_claim.shard} worker={slot_claim.worker_id}")
+        return b
+
+    def _slot_row_checked(self, s, slot_claim, msg, now):
+        self._assert_slot_fencing(s, slot_claim, now)
+        if msg.topic_root != slot_claim.topic_root:
+            raise ValueError("cross-topic slot write")
+        row = s.execute(
+            f"SELECT {self._SLOT_COLS} FROM uploads WHERE topic_root=? "
+            "AND old_msg_id=? ORDER BY id DESC LIMIT 1",
+            (msg.topic_root, msg.old_msg_id)).one()
+        if not row or row.get("slot_batch_id") != slot_claim.batch_id:
+            raise HeadOfLineError(
+                f"old_msg_id={msg.old_msg_id} not in slot batch")
+        if row.get("slot_shard") != slot_claim.shard:
+            raise FencingError(
+                f"old_msg_id={msg.old_msg_id} assigned shard "
+                f"{row.get('slot_shard')}, not {slot_claim.shard} "
+                "(creator must be editor: author-required)")
+        if row["fingerprint"] not in ("", None, msg.fingerprint):
+            raise HeadOfLineError("slot fingerprint drift; park")
+        return row
+
+    def reserve_slot_batch(self, claim, batch_id, messages,
+                           shard_count=5, now=None):
+        from gori_fixed.slots import (slot_ineligible_reason,
+                                      valid_batch_id)
+        if not valid_batch_id(batch_id):
+            raise ValueError(f"invalid slot batch_id {batch_id!r}")
+        if isinstance(shard_count, bool) or not (1 <= shard_count <= 8):
+            raise ValueError("shard_count must be 1..8")
+        messages = sorted(messages, key=lambda m: m.old_msg_id)
+        if not messages:
+            raise ValueError("slot batch needs at least one message")
+        for m in messages:
+            self._check_msg_topic(claim, m)
+            bad = slot_ineligible_reason(m)
+            if bad:
+                raise ValueError(
+                    f"old_msg_id={m.old_msg_id} slot-ineligible: {bad}")
+        if len({m.old_msg_id for m in messages}) != len(messages):
+            raise ValueError("duplicate old_msg_id in slot batch")
+        self.ensure_slot_schema()
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            self._assert_fencing(s, claim, now)
+            reads = s.execute_many([
+                ("SELECT 1 AS x FROM slot_batches WHERE topic_root=? "
+                 "AND state IN ('reserved','active') LIMIT 1",
+                 (claim.topic_root,)),
+                ("SELECT 1 AS x FROM uploads WHERE topic_root=? AND "
+                 "status IN ('slot','slot_reserved') LIMIT 1",
+                 (claim.topic_root,)),
+                ("SELECT old_msg_id, status, fingerprint, new_msg_id "
+                 "FROM uploads WHERE topic_root=? AND old_msg_id IN ("
+                 + ",".join("?" * len(messages)) + ")",
+                 (claim.topic_root,
+                  *[m.old_msg_id for m in messages]))])
+            if reads[0].one():
+                raise HeadOfLineError(
+                    "another slot batch is active for this topic")
+            if reads[1].one():
+                raise HeadOfLineError("slot rows already exist")
+            head = self._first_unsettled(s, claim.topic_root)
+            if head is not None and head < messages[0].old_msg_id:
+                raise HeadOfLineError(
+                    f"manifest head {head} unsettled before slot "
+                    "batch; batch must be the strict prefix")
+            by_old = {r["old_msg_id"]: r for r in reads[2].rows}
+            for m in messages:
+                row = by_old.get(m.old_msg_id)
+                if row is None:
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} has no ledger row")
+                if row["status"] not in (
+                        "pending", "intent", "parked", "failed",
+                        "sent_unverified"):
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} status "
+                        f"{row['status']!r} cannot reserve a slot")
+                if row["fingerprint"] not in ("", None, m.fingerprint):
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} fingerprint drift")
+                if row.get("new_msg_id"):
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} already has a "
+                        "dest id; adopt/repair before slotting")
+            stmts = [(
+                "INSERT INTO slot_batches (batch_id, topic_root, "
+                "first_old_msg_id, last_old_msg_id, shard_count, "
+                "state, created_at, updated_at) VALUES "
+                "(?,?,?,?,?,'reserved',?,?)",
+                (batch_id, claim.topic_root, messages[0].old_msg_id,
+                 messages[-1].old_msg_id, shard_count, now, now))]
+            for i, m in enumerate(messages):
+                stmts.append((
+                    "UPDATE uploads SET status='slot_reserved', "
+                    "placeholder=1, kind='placeholder', "
+                    "slot_batch_id=?, slot_shard=?, "
+                    "slot_created_at=NULL, park_reason='', "
+                    "retry_after=NULL, updated_at=? WHERE topic_root=? "
+                    "AND old_msg_id=?",
+                    (batch_id, i % shard_count, now, m.topic_root,
+                     m.old_msg_id)))
+            s.execute_many(stmts, idempotent=True)
+            return {"batch_id": batch_id,
+                    "topic_root": claim.topic_root,
+                    "first_old_msg_id": messages[0].old_msg_id,
+                    "last_old_msg_id": messages[-1].old_msg_id,
+                    "count": len(messages), "shard_count": shard_count}
+        return self.client.run_transaction(unit)
+
+    def claim_slot_shard(self, batch_id, shard, worker_id,
+                         lease_seconds, budget_seconds, now=None):
+        if isinstance(shard, bool) or not isinstance(shard, int) \
+                or shard < 0:
+            raise ValueError("shard must be a non-negative int")
+        if not isinstance(worker_id, str) or not worker_id:
+            raise ValueError("worker_id must be a non-empty str")
+        lease_seconds = _finite("lease_seconds", lease_seconds)
+        budget_seconds = _finite("budget_seconds", budget_seconds)
+        if lease_seconds <= 0 or budget_seconds >= lease_seconds:
+            raise ValueError("budget must be < lease")
+        self.ensure_slot_schema()
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            b = s.execute(
+                "SELECT * FROM slot_batches WHERE batch_id=?",
+                (batch_id,)).one()
+            if not b or b["state"] not in ("reserved", "active") \
+                    or shard >= b["shard_count"]:
+                return None
+            t = s.execute(
+                f"SELECT {_TOPIC_COLS} FROM topics WHERE old_root=?",
+                (b["topic_root"],)).one()
+            if t and t["lease_expires_at"] \
+                    and t["lease_expires_at"] > now \
+                    and t["claimed_by"]:
+                return None  # normal wave holds the topic
+            s.execute(
+                "INSERT OR IGNORE INTO slot_claims (batch_id, shard) "
+                "VALUES (?,?)", (batch_id, shard), idempotent=True)
+            r = s.execute(
+                "UPDATE slot_claims SET worker_id=?, "
+                "fencing_token=fencing_token+1, lease_expires_at=? "
+                "WHERE batch_id=? AND shard=? AND "
+                "(lease_expires_at IS NULL OR lease_expires_at<=?) "
+                "RETURNING fencing_token, lease_expires_at",
+                (worker_id, now + lease_seconds, batch_id, shard, now),
+                idempotent=False).one()
+            if r is None:
+                return None
+            s.execute(
+                "UPDATE slot_batches SET state='active', updated_at=? "
+                "WHERE batch_id=?", (now, batch_id), idempotent=True)
+            return SlotClaim(batch_id, b["topic_root"], shard,
+                             worker_id, r["fencing_token"],
+                             r["lease_expires_at"])
+        return self.client.run_transaction(unit)
+
+    def heartbeat_slot(self, slot_claim, lease_seconds, now=None):
+        lease_seconds = _finite("lease_seconds", lease_seconds)
+        now = time.time() if now is None else _finite("now", now)
+        r = self.client.execute(
+            "UPDATE slot_claims SET lease_expires_at=? WHERE batch_id=? "
+            "AND shard=? AND worker_id=? AND fencing_token=? "
+            "AND lease_expires_at>?",
+            (now + lease_seconds, slot_claim.batch_id, slot_claim.shard,
+             slot_claim.worker_id, slot_claim.fencing_token, now),
+            idempotent=True)
+        if r.rows_written != 1:
+            raise LeaseLost(
+                f"slot lease lost batch={slot_claim.batch_id} "
+                f"shard={slot_claim.shard}")
+        return True
+
+    def release_slot(self, slot_claim):
+        r = self.client.execute(
+            "UPDATE slot_claims SET worker_id=NULL, "
+            "lease_expires_at=NULL WHERE batch_id=? AND shard=? "
+            "AND worker_id=? AND fencing_token=?",
+            (slot_claim.batch_id, slot_claim.shard,
+             slot_claim.worker_id, slot_claim.fencing_token),
+            idempotent=True)
+        return r.rows_written == 1
+
+    def slot_rows(self, batch_id):
+        self.ensure_slot_schema()
+        return self.client.execute(
+            f"SELECT {self._SLOT_COLS} FROM uploads "
+            "WHERE slot_batch_id=? ORDER BY old_msg_id",
+            (batch_id,)).rows
+
+    def slot_batch(self, batch_id):
+        self.ensure_slot_schema()
+        return self._one(
+            "SELECT * FROM slot_batches WHERE batch_id=?", (batch_id,))
+
+    def begin_slot_create(self, slot_claim, msg, now=None):
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            row = self._slot_row_checked(s, slot_claim, msg, now)
+            if row["status"] == "slot_reserved":
+                earlier = s.execute(
+                    "SELECT old_msg_id FROM uploads WHERE "
+                    "slot_batch_id=? AND old_msg_id<? AND "
+                    "status='slot_reserved' ORDER BY old_msg_id "
+                    "LIMIT 1", (slot_claim.batch_id,
+                                msg.old_msg_id)).one()
+                if earlier:
+                    raise HeadOfLineError(
+                        f"slot creation turn: {earlier['old_msg_id']} "
+                        "not yet created; dummy order would break")
+            return row
+        return self.client.run_transaction(unit)
+
+    def confirm_slot_created(self, slot_claim, msg, new_msg_id,
+                             now=None):
+        _pos_int("new_msg_id", new_msg_id)
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            row = self._slot_row_checked(s, slot_claim, msg, now)
+            if row["status"] in ("slot", "done"):
+                if row["new_msg_id"] != new_msg_id:
+                    raise HeadOfLineError(
+                        "slot already created with a different dummy id")
+                return True
+            if row["status"] != "slot_reserved":
+                raise HeadOfLineError(
+                    f"cannot confirm dummy from status {row['status']}")
+            clash = s.execute(
+                "SELECT old_msg_id FROM uploads WHERE topic_root=? "
+                "AND new_msg_id=? AND old_msg_id != ? LIMIT 1",
+                (msg.topic_root, new_msg_id, msg.old_msg_id)).one()
+            if clash:
+                raise HeadOfLineError(
+                    "dummy id already claimed by another row")
+            s.execute(
+                "UPDATE uploads SET status='slot', new_msg_id=?, "
+                "placeholder=1, kind='placeholder', "
+                "slot_created_at=?, park_reason='', updated_at=? "
+                "WHERE topic_root=? AND old_msg_id=? AND "
+                "status='slot_reserved'",
+                (new_msg_id, now, now, msg.topic_root, msg.old_msg_id),
+                idempotent=True)
+            return True
+        return self.client.run_transaction(unit)
+
+    def settle_slot_done(self, slot_claim, msg, new_msg_id, now=None):
+        _pos_int("new_msg_id", new_msg_id)
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            row = self._slot_row_checked(s, slot_claim, msg, now)
+            if row["status"] == "done":
+                if row["new_msg_id"] != new_msg_id:
+                    raise HeadOfLineError(
+                        "slot done with a different dest id")
+                return True
+            if row["status"] != "slot" \
+                    or row["new_msg_id"] != new_msg_id:
+                raise HeadOfLineError(
+                    "settle requires status='slot' with the dummy id "
+                    "(edit in place, never a second message)")
+            s.execute(
+                "UPDATE uploads SET status='done', placeholder=0, "
+                "kind=CASE WHEN media_kind IN "
+                "('video','document','photo','audio','animation') "
+                "THEN media_kind ELSE 'document' END, park_reason='', "
+                "retry_after=NULL, updated_at=? WHERE topic_root=? "
+                "AND old_msg_id=? AND status='slot'",
+                (now, msg.topic_root, msg.old_msg_id),
+                idempotent=True)
+            head = self._first_unsettled(s, slot_claim.topic_root)
+            if head is None:
+                prefix = s.execute(
+                    "SELECT COALESCE(MAX(old_msg_id),0) AS p FROM "
+                    "source_manifest WHERE topic_root=?",
+                    (slot_claim.topic_root,)).one()["p"]
+            else:
+                reads = s.execute_many([
+                    ("SELECT COALESCE(MAX(old_msg_id),0) AS p FROM "
+                     "source_manifest WHERE topic_root=? AND "
+                     "old_msg_id<?", (slot_claim.topic_root, head)),
+                    ("SELECT COALESCE(MAX(old_msg_id),0) AS p FROM "
+                     "uploads WHERE topic_root=? AND old_msg_id<? AND "
+                     "status IN ('done','dead','skipped')",
+                     (slot_claim.topic_root, head))])
+                prefix = max(reads[0].one()["p"], reads[1].one()["p"])
+            if prefix:
+                s.execute(
+                    "UPDATE topics SET cursor=MAX(COALESCE(cursor,0),"
+                    "?) WHERE old_root=?",
+                    (prefix, slot_claim.topic_root), idempotent=True)
+            return True
+        return self.client.run_transaction(unit)
+
+    def park_slot(self, slot_claim, msg, reason="", retry_after=None,
+                  now=None):
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            self._slot_row_checked(s, slot_claim, msg, now)
+            s.execute(
+                "UPDATE uploads SET park_reason=?, retry_after=?, "
+                "updated_at=? WHERE topic_root=? AND old_msg_id=? "
+                "AND status IN ('slot','slot_reserved')",
+                (str(reason)[:500], retry_after, now, msg.topic_root,
+                 msg.old_msg_id), idempotent=True)
+        return self.client.run_transaction(unit)
+
+    def note_slot_attempt(self, slot_claim, msg, now=None):
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            self._slot_row_checked(s, slot_claim, msg, now)
+            s.execute(
+                "UPDATE uploads SET attempts=attempts+1, updated_at=? "
+                "WHERE topic_root=? AND old_msg_id=? AND status IN "
+                "('slot','slot_reserved')",
+                (now, msg.topic_root, msg.old_msg_id),
+                idempotent=False)
+        return self.client.run_transaction(unit)
+
+    def revert_slot_row(self, slot_claim, msg, now=None):
+        """Rollback to pending; caller must have deleted + verified
+        the dummy/edited message gone first (see sqlite reference)."""
+        now = time.time() if now is None else _finite("now", now)
+
+        def unit(s):
+            row = self._slot_row_checked(s, slot_claim, msg, now)
+            if row["status"] not in ("slot", "slot_reserved", "done"):
+                raise HeadOfLineError(
+                    f"cannot revert slot row in status {row['status']}")
+            s.execute(
+                "UPDATE uploads SET status='pending', new_msg_id=NULL, "
+                "placeholder=0, kind=CASE WHEN media_kind IN "
+                "('video','document','photo','audio','animation') "
+                "THEN media_kind ELSE kind END, slot_batch_id=NULL, "
+                "slot_shard=NULL, slot_created_at=NULL, "
+                "park_reason='', retry_after=NULL, updated_at=? "
+                "WHERE topic_root=? AND old_msg_id=?",
+                (now, msg.topic_root, msg.old_msg_id),
+                idempotent=True)
+            return True
+        return self.client.run_transaction(unit)
+
+    def complete_slot_batch(self, batch_id, now=None):
+        now = time.time() if now is None else _finite("now", now)
+        rows = self.slot_rows(batch_id)
+        if any(r["status"] in ("slot", "slot_reserved") for r in rows):
+            return None
+        state = "complete" if rows and all(
+            r["status"] == "done" for r in rows) else "aborted"
+        self.client.execute(
+            "UPDATE slot_batches SET state=?, updated_at=? "
+            "WHERE batch_id=? AND state IN ('reserved','active')",
+            (state, now, batch_id), idempotent=True)
+        return state
+
 
     # -- dispatch single lock --------------------------------------------------
     def acquire_dispatch(self, holder, ttl_seconds, now=None):
@@ -1671,6 +2099,9 @@ UPLOAD_ADD_COLUMNS = {
     "fingerprint": "TEXT NOT NULL DEFAULT ''",
     "updated_at": "REAL NOT NULL DEFAULT 0",
     "worker_id": "TEXT",
+    "slot_batch_id": "TEXT",
+    "slot_shard": "INTEGER",
+    "slot_created_at": "REAL",
 }
 # Worker dispatch state (panel.js/cron.js): last_dispatch (unixepoch
 # seconds, NULL = never dispatched), last_shards (csv), last_results
@@ -1697,6 +2128,17 @@ NEW_TABLES = [
     "fencing_token INTEGER NOT NULL DEFAULT 0, "
     "expires_at REAL NOT NULL DEFAULT 0, "
     "last_dispatch INTEGER, last_shards TEXT, last_results TEXT)",
+    "CREATE TABLE IF NOT EXISTS slot_batches ("
+    "batch_id TEXT PRIMARY KEY, topic_root INTEGER NOT NULL, "
+    "first_old_msg_id INTEGER NOT NULL, "
+    "last_old_msg_id INTEGER NOT NULL, shard_count INTEGER NOT NULL, "
+    "state TEXT NOT NULL DEFAULT 'reserved', "
+    "created_at REAL NOT NULL DEFAULT 0, "
+    "updated_at REAL NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS slot_claims ("
+    "batch_id TEXT NOT NULL, shard INTEGER NOT NULL, worker_id TEXT, "
+    "fencing_token INTEGER NOT NULL DEFAULT 0, "
+    "lease_expires_at REAL, PRIMARY KEY (batch_id, shard))",
     "CREATE TABLE IF NOT EXISTS meta ("
     "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 ]

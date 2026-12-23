@@ -337,6 +337,21 @@ class Claim:
     lease_expires_at: float
 
 
+@dataclass(frozen=True)
+class SlotClaim:
+    """Per-(batch, shard) fencing claim for placeholder-slot work.
+    Distinct from the per-topic Claim: 5 shards edit one topic's
+    slot range concurrently, each fenced to its own assigned rows,
+    while the topic claim stays free (normal waves refuse the topic
+    while slot rows exist)."""
+    batch_id: str
+    topic_root: int
+    shard: int
+    worker_id: str
+    fencing_token: int
+    lease_expires_at: float
+
+
 @dataclass
 class TopicResult:
     topic_root: int

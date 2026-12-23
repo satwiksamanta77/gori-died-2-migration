@@ -100,6 +100,8 @@ _DEFINITE_HINTS = ("forbidden", "invalid", "empty", "toolarge", "too_large",
                    "banned", "peeridinvalid", "messageidinvalid",
                    "mediainvalid", "filepart", "filereferenceinvalid",
                    "slowmode", "restricted", "notmodified", "topicclosed",
+                   "authorrequired", "messageauthorrequired",
+                   "edittimeexpired", "messageedittimeexpired",
                    "topicdeleted", "messagetoolong", "message_too_long")
 
 
@@ -300,7 +302,15 @@ def _map_send_error(exc, phase="send"):
     if flood is not None:
         return FloodWaitError(flood)
     name = type(exc).__name__.lower().replace("_", "")
-    if any(hint.replace("_", "") in name for hint in _DEFINITE_HINTS):
+    # RPC error codes also arrive in the message text (Telethon
+    # class names vary by version); these specific codes prove the
+    # server rejected the request and nothing committed.
+    text = str(exc).lower().replace("_", "").replace(" ", "")
+    if any(hint.replace("_", "") in name for hint in _DEFINITE_HINTS) \
+            or any(code in text for code in (
+                "messageauthorrequired", "messageedittimeexpired",
+                "messagenotmodified", "mediacaptiontoolong",
+                "chatwriteforbidden", "messageidinvalid")):
         return DefiniteSendError(str(exc)[:300] or name,
                                  meta=_definite_meta(exc, phase))
     # Timeout / connection / unknown after send started: may have
@@ -867,6 +877,17 @@ class TelethonTransport:
                     "telegram session is not authorized; fresh session "
                     "provisioning is an operator step",
                     meta={"phase": "connect"})
+        if self.author_id is None:
+            get_me = getattr(client, "get_me", None)
+            if callable(get_me):
+                try:
+                    me = self._call(get_me, phase="read")
+                    author = _as_int(_get(me, "id"))
+                    if author > 0:
+                        self.author_id = author
+                except Exception:
+                    pass  # unknown author != wrong author; verify
+                    # still gates on fingerprint/marker/size
         self._connected = True
         return self
 
@@ -1562,7 +1583,13 @@ class TelethonTransport:
         token = f"[gori:fp:{msg.fingerprint}]"
         if token not in text:
             suffix = "\n" + token
-            text = text[:max(0, 4096 - len(suffix))].rstrip() + suffix
+            text = text[:max(0, 1024 - len(suffix))].rstrip() + suffix
+        elif len(text) > 1024:
+            # Media caption limit is 1024, not 4096: truncate the
+            # body, never the marker/fp token (verify/adopt keys).
+            tail = text[text.rfind("[gori:"):]
+            text = text[:max(0, 1024 - len(tail) - 1)].rstrip() \
+                + "\n" + tail
         with tempfile.TemporaryDirectory(
                 prefix="gori-placeholder-") as directory:
             path = os.path.join(
@@ -1584,6 +1611,71 @@ class TelethonTransport:
                 "placeholder send returned no message id; "
                 "verify before any retry")
         return ids[0]
+
+    def edit_placeholder(self, dest_topic_id, new_msg_id, msg,
+                         caption: str) -> int:
+        """Replace a dummy placeholder's media in place with the real
+        file (slot mode). Same download/parallel-upload/attributes/
+        thumb path as send(); the commit is client.edit_message on
+        the EXISTING message id, so destination order cannot move
+        and an ambiguous outcome can be verified/retried on the same
+        id without ever duplicating a message.
+
+        Author rule: Telegram requires the message author to edit
+        (MESSAGE_AUTHOR_REQUIRED) and edits expire ~48h after
+        creation in groups (MESSAGE_EDIT_TIME_EXPIRED); both map to
+        DefiniteSendError via _map_send_error hints. The slot engine
+        guarantees creator == editor shard and refuses late starts.
+        """
+        self._check_dest_allowed(dest_topic_id)
+        if isinstance(new_msg_id, bool) \
+                or not isinstance(new_msg_id, int) or new_msg_id <= 0:
+            raise DefiniteSendError(
+                f"edit_placeholder bad new_msg_id {new_msg_id!r}",
+                meta={"phase": "edit"})
+        if msg.kind != "media" or msg.media_kind in (
+                "unknown", "missing", "service", "placeholder",
+                "poll", "photo", "sticker", "voice", "text"):
+            raise DefiniteSendError(
+                f"media_kind={msg.media_kind or msg.kind} cannot "
+                "replace a document dummy via edit",
+                meta={"phase": "classify", "media_kind": msg.media_kind})
+        client = self._require_client()
+        edit = getattr(client, "edit_message", None)
+        if not callable(edit):
+            raise DefiniteSendError(
+                "client has no edit_message; slot mode unavailable",
+                meta={"phase": "edit"})
+        with tempfile.TemporaryDirectory(prefix="gori-edit-") as directory:
+            self._check_disk(directory, msg.size)
+            path = self._download_one(msg, directory)
+            thumb = self._thumb_for(msg, directory)
+            handle = self._parallel_upload_or_none(msg, path)
+            force_dc_port(client, self.dc_port)
+            kwargs = {
+                "text": caption,
+                "file": handle if handle is not None else path,
+                "attributes": self._attributes_for(msg),
+                "force_document": msg.media_kind == "document",
+                "parse_mode": (),
+            }
+            if thumb is not None:
+                kwargs["thumb"] = thumb
+            if msg.media_kind in ("video", "animation"):
+                kwargs["supports_streaming"] = msg.supports_streaming
+            try:
+                result = self._call(
+                    edit, self.dest_chat_id, new_msg_id,
+                    phase="send", **_supported_kwargs(edit, kwargs))
+            except Exception as exc:
+                raise _map_send_error(exc, phase="edit_message") \
+                    from None
+        ids = _ids_from_result(result)
+        if ids and ids[0] != new_msg_id:
+            raise AmbiguousSendError(
+                f"edit returned id {ids[0]} != placeholder "
+                f"{new_msg_id}; verify before any retry")
+        return new_msg_id
 
     # ---------------------------------------------------------------- bot copy
     def bot_copy(self, dest_topic_id, msg: SourceMessage,

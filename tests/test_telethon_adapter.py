@@ -113,6 +113,8 @@ class FakeClient:
         self.downloads = []
         self.deleted = []
         self.created_topics = []
+        self.edited_messages = []
+        self.edit_behaviour = "ok"  # ok|author|expired|flood|unknown
         self.get_calls = []
         self.download_errors = []
         self.send_behaviour = "ok"  # ok|flood|hang|forbidden|unknown
@@ -206,6 +208,27 @@ class FakeClient:
         self.next_id += 1
         self.dest_msgs.append(raw_msg(self.next_id, text, reply_top=reply_to))
         return SimpleNamespace(id=self.next_id)
+
+    async def edit_message(self, entity, message, text=None, file=None,
+                           attributes=None, thumb=None,
+                           force_document=False, parse_mode=None,
+                           supports_streaming=False):
+        self.edited_messages.append(
+            {"entity": entity, "message": message, "text": text,
+             "file": file, "attributes": attributes, "thumb": thumb,
+             "force_document": force_document,
+             "supports_streaming": supports_streaming,
+             "existed": os.path.exists(file) if isinstance(file, str)
+             else None})
+        if self.edit_behaviour == "author":
+            raise RuntimeError("MESSAGE_AUTHOR_REQUIRED")
+        if self.edit_behaviour == "expired":
+            raise RuntimeError("MESSAGE_EDIT_TIME_EXPIRED")
+        if self.edit_behaviour == "flood":
+            raise FloodWaitErrorFake(30)
+        if self.edit_behaviour == "unknown":
+            raise RuntimeError("socket exploded mid-edit")
+        return SimpleNamespace(id=message)
 
     async def delete_messages(self, entity, ids):
         self.deleted.append((entity, list(ids)))
@@ -604,6 +627,33 @@ class TestAllowlistSearchDeleteTopics(AdapterTestCase):
                          "placeholder:" + msg.fingerprint)
         self.assertEqual(dest[0].marker_key_prefix,
                          msg.idempotency_key[:16])
+
+    def test_edit_placeholder_replaces_media_same_id(self):
+        transport = self.make()
+        msg = video_source(grouped_id=None)
+        self.client.source_msgs = {100: video_raw()}
+        caption = msg.caption_with_marker(True)
+        out = transport.edit_placeholder(20, 9001, msg, caption)
+        self.assertEqual(out, 9001)
+        self.assertEqual(len(self.client.edited_messages), 1)
+        rec = self.client.edited_messages[0]
+        self.assertEqual(rec["message"], 9001)
+        self.assertEqual(rec["text"], caption)
+        self.assertTrue(rec["existed"])
+        self.assertTrue(rec["supports_streaming"])
+
+    def test_edit_placeholder_error_mapping(self):
+        transport = self.make()
+        msg = video_source(grouped_id=None)
+        self.client.source_msgs = {100: video_raw()}
+        for behaviour, exc_type in (
+                ("author", DefiniteSendError),
+                ("expired", DefiniteSendError),
+                ("flood", FloodWaitError),
+                ("unknown", AmbiguousSendError)):
+            self.client.edit_behaviour = behaviour
+            with self.assertRaises(exc_type, msg=behaviour):
+                transport.edit_placeholder(20, 9001, msg, "cap")
 
     def test_delete_verify_confirmed_gone_only(self):
         transport = self.make()

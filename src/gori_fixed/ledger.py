@@ -25,7 +25,9 @@ import sqlite3
 import time
 from typing import Iterable, Optional
 
-from .models import Claim, FencingError, HeadOfLineError, SourceMessage
+from .models import (Claim, FencingError, HeadOfLineError, LeaseLost,
+                     SlotClaim,
+                     SourceMessage)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -59,7 +61,28 @@ CREATE TABLE IF NOT EXISTS uploads (
   kind TEXT NOT NULL DEFAULT '',
   media_kind TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL DEFAULT 0,
+  slot_batch_id TEXT,
+  slot_shard INTEGER,
+  slot_created_at REAL,
   PRIMARY KEY (topic_root, old_msg_id)
+);
+CREATE TABLE IF NOT EXISTS slot_batches (
+  batch_id TEXT PRIMARY KEY,
+  topic_root INTEGER NOT NULL,
+  first_old_msg_id INTEGER NOT NULL,
+  last_old_msg_id INTEGER NOT NULL,
+  shard_count INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'reserved',
+  created_at REAL NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS slot_claims (
+  batch_id TEXT NOT NULL,
+  shard INTEGER NOT NULL,
+  worker_id TEXT,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  lease_expires_at REAL,
+  PRIMARY KEY (batch_id, shard)
 );
 CREATE INDEX IF NOT EXISTS uploads_fp ON uploads(topic_root, fingerprint);
 -- Optimization indexes (docs/OPTIMIZATION.md): covering, so the hot
@@ -155,6 +178,9 @@ class Ledger:
                 ("uploads", "park_reason", "TEXT NOT NULL DEFAULT ''"),
                 ("uploads", "retry_after", "REAL"),
                 ("uploads", "media_kind", "TEXT NOT NULL DEFAULT ''"),
+                ("uploads", "slot_batch_id", "TEXT"),
+                ("uploads", "slot_shard", "INTEGER"),
+                ("uploads", "slot_created_at", "REAL"),
                 ("uploads", "kind", "TEXT NOT NULL DEFAULT ''"),
                 # Worker dispatch state (panel.js/cron.js); a
                 # pre-existing dispatch_lock gains these in place.
@@ -261,6 +287,11 @@ class Ledger:
         t = self.topic(topic_root)
         if not t or not t["closed"] or not t["allowed"]:
             return None  # closed topics only; General/open/blah never claimable
+        if self.db.execute(
+                "SELECT 1 FROM uploads WHERE topic_root=? "
+                "AND status IN ('slot','slot_reserved') LIMIT 1",
+                (topic_root,)).fetchone():
+            return None  # slot batch active: normal wave must not race it
         if t["status"] == "quarantined":
             return None
         cur = self.db.execute(
@@ -361,6 +392,11 @@ class Ledger:
             # the re-adopt update rolls back too.
             check = dict(row) if row is not None else self.upload(
                 msg.topic_root, msg.old_msg_id)
+            if check is not None and check["status"] in (
+                    "slot", "slot_reserved"):
+                raise HeadOfLineError(
+                    f"old_msg_id={msg.old_msg_id} is in a placeholder "
+                    "slot batch; normal send refused")
             if check is not None and check["fingerprint"] not in ("", msg.fingerprint):
                 raise HeadOfLineError(
                     f"intent conflict old_msg_id={msg.old_msg_id}: ledger "
@@ -400,7 +436,7 @@ class Ledger:
             self.db.execute(
                 """UPDATE uploads SET status='sent_unverified', attempts=attempts+1,
                      updated_at=? WHERE topic_root=? AND old_msg_id=?
-                     AND status NOT IN ('done','dead','skipped')""",
+                     AND status NOT IN ('done','dead','skipped','slot','slot_reserved')""",
                 (now, msg.topic_root, msg.old_msg_id))
             self.db.execute("COMMIT")
         except Exception:
@@ -436,7 +472,7 @@ class Ledger:
             self.db.execute(
                 "UPDATE uploads SET status='parked', park_reason=?, "
                 "retry_after=?, updated_at=? "
-                "WHERE topic_root=? AND old_msg_id=? AND status NOT IN ('done','dead','skipped')",
+                "WHERE topic_root=? AND old_msg_id=? AND status NOT IN ('done','dead','skipped','slot','slot_reserved')",
                 (str(reason)[:500], retry_after, now,
                  msg.topic_root, msg.old_msg_id))
             self.db.execute(
@@ -463,7 +499,7 @@ class Ledger:
         self.db.execute(
             "UPDATE uploads SET attempts=0, status='intent', park_reason='', "
             "retry_after=NULL WHERE topic_root=? AND old_msg_id=? "
-            "AND status NOT IN ('done','dead','skipped')",
+            "AND status NOT IN ('done','dead','skipped','slot','slot_reserved')",
             (topic_root, old_msg_id))
         self.clear_park(topic_root)
 
@@ -948,7 +984,7 @@ class Ledger:
                                    ELSE kind END,
                          worker_id=?, fencing_token=?, updated_at=?
                        WHERE topic_root=? AND old_msg_id=?
-                         AND status NOT IN ('done','dead','skipped')""",
+                         AND status NOT IN ('done','dead','skipped','slot','slot_reserved')""",
                     [(it.get("status", "done"), it["new_msg_id"],
                       int(bool(it.get("placeholder"))),
                       int(bool(it.get("placeholder"))), claim.worker_id,
@@ -1068,7 +1104,7 @@ class Ledger:
             """SELECT old_msg_id,status,attempts,placeholder,new_msg_id,
                       park_reason,retry_after
                FROM uploads WHERE topic_root=?
-               AND status IN ('intent','sent_unverified','parked')
+               AND status IN ('intent','sent_unverified','parked','slot','slot_reserved')
                ORDER BY old_msg_id""", (topic_root,))]
         return {"cursor": t["cursor"] if t else 0, "pending": pending,
                 "status": t["status"] if t else None}
@@ -1123,6 +1159,404 @@ class Ledger:
         r = self.db.execute("SELECT * FROM repairs WHERE repair_id=?",
                             (repair_id,)).fetchone()
         return dict(r) if r else None
+
+    # -- placeholder slots (multi-shard append, default off) -------------
+    def _assert_slot_fencing(self, slot_claim, now):
+        r = self.db.execute(
+            "SELECT * FROM slot_claims WHERE batch_id=? AND shard=?",
+            (slot_claim.batch_id, slot_claim.shard)).fetchone()
+        b = self.db.execute(
+            "SELECT * FROM slot_batches WHERE batch_id=?",
+            (slot_claim.batch_id,)).fetchone()
+        if (not r or not b or b["state"] not in ("reserved", "active")
+                or r["worker_id"] != slot_claim.worker_id
+                or r["fencing_token"] != slot_claim.fencing_token
+                or not r["lease_expires_at"]
+                or r["lease_expires_at"] <= now):
+            raise FencingError(
+                f"stale slot claim batch={slot_claim.batch_id} "
+                f"shard={slot_claim.shard} worker={slot_claim.worker_id}")
+        return dict(b)
+
+    def reserve_slot_batch(self, claim, batch_id, messages,
+                           shard_count=5, now=None):
+        """Coordinator (topic claim holder) reserves a strict-prefix
+        batch: rows pending/intent/parked/failed -> slot_reserved,
+        assigned shard i % shard_count (creator == editor, author-
+        required edit). Refuses settled/slot rows, fingerprint
+        drift, an unsettled manifest head before the batch, or any
+        other active batch/slot rows in the topic. Cursor untouched:
+        slot rows are unsettled, so head-of-line holds."""
+        from .slots import slot_ineligible_reason, valid_batch_id
+        if not valid_batch_id(batch_id):
+            raise ValueError(f"invalid slot batch_id {batch_id!r}")
+        if isinstance(shard_count, bool) or not (1 <= shard_count <= 8):
+            raise ValueError("shard_count must be 1..8")
+        messages = sorted(messages, key=lambda m: m.old_msg_id)
+        if not messages:
+            raise ValueError("slot batch needs at least one message")
+        for m in messages:
+            self._check_msg_topic(claim, m)
+            bad = slot_ineligible_reason(m)
+            if bad:
+                raise ValueError(
+                    f"old_msg_id={m.old_msg_id} slot-ineligible: {bad}")
+        if len({m.old_msg_id for m in messages}) != len(messages):
+            raise ValueError("duplicate old_msg_id in slot batch")
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._assert_fencing(claim, now)
+            if self.db.execute(
+                    "SELECT 1 FROM slot_batches WHERE topic_root=? "
+                    "AND state IN ('reserved','active') LIMIT 1",
+                    (claim.topic_root,)).fetchone():
+                raise HeadOfLineError(
+                    "another slot batch is active for this topic")
+            if self.db.execute(
+                    "SELECT 1 FROM uploads WHERE topic_root=? AND "
+                    "status IN ('slot','slot_reserved') LIMIT 1",
+                    (claim.topic_root,)).fetchone():
+                raise HeadOfLineError("slot rows already exist")
+            head = self.first_unsettled(claim.topic_root)
+            if head is not None and head < messages[0].old_msg_id:
+                raise HeadOfLineError(
+                    f"manifest head {head} unsettled before slot "
+                    "batch; batch must be the strict prefix")
+            for i, m in enumerate(messages):
+                row = self.upload(m.topic_root, m.old_msg_id)
+                if row is None:
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} has no ledger row; "
+                        "register manifest/intent first")
+                if row["status"] not in (
+                        "pending", "intent", "parked", "failed",
+                        "sent_unverified"):
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} status "
+                        f"{row['status']!r} cannot reserve a slot")
+                if row["fingerprint"] not in ("", m.fingerprint):
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} fingerprint drift")
+                if row.get("new_msg_id"):
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} already has a dest "
+                        "id; adopt/repair before slotting")
+            self.db.execute(
+                "INSERT INTO slot_batches (batch_id, topic_root, "
+                "first_old_msg_id, last_old_msg_id, shard_count, state, "
+                "created_at, updated_at) VALUES (?,?,?,?,?,'reserved',"
+                "?,?)",
+                (batch_id, claim.topic_root, messages[0].old_msg_id,
+                 messages[-1].old_msg_id, shard_count, now, now))
+            for i, m in enumerate(messages):
+                self.db.execute(
+                    "UPDATE uploads SET status='slot_reserved', "
+                    "placeholder=1, kind='placeholder', "
+                    "slot_batch_id=?, slot_shard=?, slot_created_at=NULL, "
+                    "park_reason='', retry_after=NULL, updated_at=? "
+                    "WHERE topic_root=? AND old_msg_id=?",
+                    (batch_id, i % shard_count, now, m.topic_root,
+                     m.old_msg_id))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+        return {"batch_id": batch_id, "topic_root": claim.topic_root,
+                "first_old_msg_id": messages[0].old_msg_id,
+                "last_old_msg_id": messages[-1].old_msg_id,
+                "count": len(messages), "shard_count": shard_count}
+
+    def claim_slot_shard(self, batch_id, shard, worker_id,
+                         lease_seconds, budget_seconds, now=None):
+        """CAS claim of one (batch, shard) range. Refuses while a
+        normal topic lease is live (wave racing slots) or the batch
+        is complete/aborted. Fencing token increments per claim."""
+        if isinstance(shard, bool) or not isinstance(shard, int) \
+                or shard < 0:
+            raise ValueError("shard must be a non-negative int")
+        if not isinstance(worker_id, str) or not worker_id:
+            raise ValueError("worker_id must be a non-empty str")
+        lease_seconds = _finite("lease_seconds", lease_seconds)
+        budget_seconds = _finite("budget_seconds", budget_seconds)
+        if lease_seconds <= 0 or budget_seconds >= lease_seconds:
+            raise ValueError("budget must be < lease")
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            b = self.db.execute(
+                "SELECT * FROM slot_batches WHERE batch_id=?",
+                (batch_id,)).fetchone()
+            if not b or b["state"] not in ("reserved", "active") \
+                    or shard >= b["shard_count"]:
+                self.db.execute("ROLLBACK"); return None
+            t = self.topic(b["topic_root"])
+            if t and t["lease_expires_at"] \
+                    and t["lease_expires_at"] > now \
+                    and t["claimed_by"]:
+                self.db.execute("ROLLBACK"); return None
+            self.db.execute(
+                "INSERT OR IGNORE INTO slot_claims (batch_id, shard) "
+                "VALUES (?,?)", (batch_id, shard))
+            cur = self.db.execute(
+                "UPDATE slot_claims SET worker_id=?, "
+                "fencing_token=fencing_token+1, lease_expires_at=? "
+                "WHERE batch_id=? AND shard=? AND "
+                "(lease_expires_at IS NULL OR lease_expires_at<=?)",
+                (worker_id, now + lease_seconds, batch_id, shard, now))
+            if cur.rowcount != 1:
+                self.db.execute("ROLLBACK"); return None
+            self.db.execute(
+                "UPDATE slot_batches SET state='active', updated_at=? "
+                "WHERE batch_id=?", (now, batch_id))
+            r = self.db.execute(
+                "SELECT * FROM slot_claims WHERE batch_id=? AND shard=?",
+                (batch_id, shard)).fetchone()
+            self.db.execute("COMMIT")
+            return SlotClaim(batch_id, b["topic_root"], shard, worker_id,
+                             r["fencing_token"], r["lease_expires_at"])
+        except Exception:
+            try: self.db.execute("ROLLBACK")
+            except Exception: pass
+            raise
+
+    def heartbeat_slot(self, slot_claim, lease_seconds, now=None):
+        lease_seconds = _finite("lease_seconds", lease_seconds)
+        now = time.time() if now is None else _finite("now", now)
+        cur = self.db.execute(
+            "UPDATE slot_claims SET lease_expires_at=? WHERE batch_id=? "
+            "AND shard=? AND worker_id=? AND fencing_token=? "
+            "AND lease_expires_at>?",
+            (now + lease_seconds, slot_claim.batch_id, slot_claim.shard,
+             slot_claim.worker_id, slot_claim.fencing_token, now))
+        if cur.rowcount != 1:
+            raise LeaseLost(
+                f"slot lease lost batch={slot_claim.batch_id} "
+                f"shard={slot_claim.shard}")
+        return True
+
+    def release_slot(self, slot_claim):
+        cur = self.db.execute(
+            "UPDATE slot_claims SET worker_id=NULL, "
+            "lease_expires_at=NULL WHERE batch_id=? AND shard=? "
+            "AND worker_id=? AND fencing_token=?",
+            (slot_claim.batch_id, slot_claim.shard,
+             slot_claim.worker_id, slot_claim.fencing_token))
+        return cur.rowcount == 1
+
+    def slot_rows(self, batch_id):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM uploads WHERE slot_batch_id=? "
+            "ORDER BY old_msg_id", (batch_id,))]
+
+    def slot_batch(self, batch_id):
+        r = self.db.execute(
+            "SELECT * FROM slot_batches WHERE batch_id=?",
+            (batch_id,)).fetchone()
+        return dict(r) if r else None
+
+    def _slot_row_checked(self, slot_claim, msg, now):
+        self._assert_slot_fencing(slot_claim, now)
+        if msg.topic_root != slot_claim.topic_root:
+            raise ValueError("cross-topic slot write")
+        row = self.upload(msg.topic_root, msg.old_msg_id)
+        if not row or row.get("slot_batch_id") != slot_claim.batch_id:
+            raise HeadOfLineError(
+                f"old_msg_id={msg.old_msg_id} not in slot batch")
+        if row.get("slot_shard") != slot_claim.shard:
+            raise FencingError(
+                f"old_msg_id={msg.old_msg_id} assigned shard "
+                f"{row.get('slot_shard')}, not {slot_claim.shard} "
+                "(creator must be editor: author-required)")
+        if row["fingerprint"] not in ("", msg.fingerprint):
+            raise HeadOfLineError("slot fingerprint drift; park")
+        return row
+
+    def begin_slot_create(self, slot_claim, msg, now=None):
+        """Turn gate: this slot may be created only when every
+        earlier batch row is already created (slot/done). This is
+        what makes dummy creation order == source order across 5
+        concurrent shard jobs."""
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._slot_row_checked(slot_claim, msg, now)
+            if row["status"] == "slot_reserved":
+                earlier = self.db.execute(
+                    "SELECT old_msg_id FROM uploads WHERE "
+                    "slot_batch_id=? AND old_msg_id<? AND "
+                    "status='slot_reserved' ORDER BY old_msg_id "
+                    "LIMIT 1", (slot_claim.batch_id,
+                                msg.old_msg_id)).fetchone()
+                if earlier:
+                    raise HeadOfLineError(
+                        f"slot creation turn: {earlier[0]} not yet "
+                        "created; dummy order would break")
+            self.db.execute("COMMIT")
+            return row
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+
+    def confirm_slot_created(self, slot_claim, msg, new_msg_id,
+                             now=None):
+        _pos_int("new_msg_id", new_msg_id)
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._slot_row_checked(slot_claim, msg, now)
+            if row["status"] in ("slot", "done"):
+                if row["new_msg_id"] != new_msg_id:
+                    raise HeadOfLineError(
+                        "slot already created with a different dummy id")
+                self.db.execute("COMMIT"); return True
+            if row["status"] != "slot_reserved":
+                raise HeadOfLineError(
+                    f"cannot confirm dummy from status {row['status']}")
+            clash = self.db.execute(
+                "SELECT topic_root, old_msg_id FROM uploads WHERE "
+                "new_msg_id=? AND NOT (topic_root=? AND old_msg_id=?)",
+                (new_msg_id, msg.topic_root, msg.old_msg_id)).fetchone()
+            if clash:
+                raise HeadOfLineError(
+                    "dummy id already claimed by another row")
+            self.db.execute(
+                "UPDATE uploads SET status='slot', new_msg_id=?, "
+                "placeholder=1, kind='placeholder', slot_created_at=?, "
+                "park_reason='', updated_at=? WHERE topic_root=? "
+                "AND old_msg_id=? AND status='slot_reserved'",
+                (new_msg_id, now, now, msg.topic_root, msg.old_msg_id))
+            self.db.execute("COMMIT")
+            return True
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+
+    def settle_slot_done(self, slot_claim, msg, new_msg_id, now=None):
+        """Edited dummy -> done, SAME new_msg_id. Out-of-order
+        settle is allowed inside the batch (order is in dest, not
+        in completion); cursor advances only over the settled
+        manifest prefix, never past an unsettled slot."""
+        _pos_int("new_msg_id", new_msg_id)
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._slot_row_checked(slot_claim, msg, now)
+            if row["status"] == "done":
+                if row["new_msg_id"] != new_msg_id:
+                    raise HeadOfLineError(
+                        "slot done with a different dest id")
+                self.db.execute("COMMIT"); return True
+            if row["status"] != "slot" \
+                    or row["new_msg_id"] != new_msg_id:
+                raise HeadOfLineError(
+                    "settle requires status='slot' with the dummy id "
+                    "(edit in place, never a second message)")
+            self.db.execute(
+                "UPDATE uploads SET status='done', placeholder=0, "
+                "kind=CASE WHEN media_kind IN "
+                "('video','document','photo','audio','animation') "
+                "THEN media_kind ELSE 'document' END, park_reason='', "
+                "retry_after=NULL, updated_at=? WHERE topic_root=? "
+                "AND old_msg_id=? AND status='slot'",
+                (now, msg.topic_root, msg.old_msg_id))
+            head = self.first_unsettled(slot_claim.topic_root)
+            if head is None:
+                prefix = self.db.execute(
+                    "SELECT COALESCE(MAX(old_msg_id),0) FROM "
+                    "source_manifest WHERE topic_root=?",
+                    (slot_claim.topic_root,)).fetchone()[0]
+            else:
+                prefix = self.db.execute(
+                    "SELECT COALESCE(MAX(old_msg_id),0) FROM "
+                    "source_manifest WHERE topic_root=? "
+                    "AND old_msg_id<?",
+                    (slot_claim.topic_root, head)).fetchone()[0]
+                settled = self.db.execute(
+                    "SELECT COALESCE(MAX(old_msg_id),0) FROM uploads "
+                    "WHERE topic_root=? AND old_msg_id<? AND status "
+                    "IN ('done','dead','skipped')",
+                    (slot_claim.topic_root, head)).fetchone()[0]
+                prefix = max(prefix, settled)
+            if prefix:
+                self.db.execute(
+                    "UPDATE topics SET cursor=MAX(cursor, ?) "
+                    "WHERE topic_root=?",
+                    (prefix, slot_claim.topic_root))
+            self.db.execute("COMMIT")
+            return True
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+
+    def park_slot(self, slot_claim, msg, reason="", retry_after=None,
+                  now=None):
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._slot_row_checked(slot_claim, msg, now)
+            self.db.execute(
+                "UPDATE uploads SET park_reason=?, retry_after=?, "
+                "updated_at=? WHERE topic_root=? AND old_msg_id=? "
+                "AND status IN ('slot','slot_reserved')",
+                (str(reason)[:500], retry_after, now, msg.topic_root,
+                 msg.old_msg_id))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+
+    def note_slot_attempt(self, slot_claim, msg, now=None):
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._slot_row_checked(slot_claim, msg, now)
+            self.db.execute(
+                "UPDATE uploads SET attempts=attempts+1, updated_at=? "
+                "WHERE topic_root=? AND old_msg_id=? AND status IN "
+                "('slot','slot_reserved')",
+                (now, msg.topic_root, msg.old_msg_id))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+
+    def revert_slot_row(self, slot_claim, msg, now=None):
+        """Rollback one row to pending. CONTRACT: caller has already
+        deleted the dummy/edited message and verified it gone (or
+        the row was only reserved, nothing created). Ledger cannot
+        verify Telegram; reverting a live dummy would orphan it and
+        break order on re-append."""
+        now = time.time() if now is None else _finite("now", now)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._slot_row_checked(slot_claim, msg, now)
+            if row["status"] not in ("slot", "slot_reserved", "done"):
+                raise HeadOfLineError(
+                    f"cannot revert slot row in status {row['status']}")
+            self.db.execute(
+                "UPDATE uploads SET status='pending', new_msg_id=NULL, "
+                "placeholder=0, kind=CASE WHEN media_kind IN "
+                "('video','document','photo','audio','animation') "
+                "THEN media_kind ELSE kind END, slot_batch_id=NULL, "
+                "slot_shard=NULL, slot_created_at=NULL, "
+                "park_reason='', retry_after=NULL, updated_at=? "
+                "WHERE topic_root=? AND old_msg_id=?",
+                (now, msg.topic_root, msg.old_msg_id))
+            self.db.execute("COMMIT")
+            return True
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+
+    def complete_slot_batch(self, batch_id, now=None):
+        """Mark batch complete/aborted when no slot rows remain.
+        Returns the state, or None while work remains."""
+        now = time.time() if now is None else _finite("now", now)
+        rows = self.slot_rows(batch_id)
+        if any(r["status"] in ("slot", "slot_reserved") for r in rows):
+            return None
+        state = "complete" if rows and all(
+            r["status"] == "done" for r in rows) else "aborted"
+        self.db.execute(
+            "UPDATE slot_batches SET state=?, updated_at=? "
+            "WHERE batch_id=? AND state IN ('reserved','active')",
+            (state, now, batch_id))
+        return state
+
 
     # -- dispatch single lock ---------------------------------------------------
     def acquire_dispatch(self, holder, ttl_seconds, now=None) -> Optional[int]:

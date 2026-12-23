@@ -1,0 +1,480 @@
+# Gori died placeholder-slot multi-shard append -- DEFAULT OFF door.
+#
+# Scope hard-coded: topic_root 61731 (SSC Pratham), pilot <= 50,
+# shards 0-4. Dispatch ONLY; no schedule/repository_dispatch/push.
+# Pushing this file runs nothing. Migrate stays disabled_manually,
+# cron schedules stay [], append-pratham wave is untouched -- but
+# do NOT dispatch slots while an append wave is running: the ledger
+# refuses slot claims while a topic lease is live and refuses
+# normal claims while slot rows exist, yet the operator sequence
+# (stop waves -> reserve -> work x5 -> verify) is the real guard.
+#
+# Why slots: dummy placeholders are created in dest order
+# (round-robin, creator shard == editor shard because Telegram
+# edit is author-required), then 5 shards edit their own dummies
+# in parallel. Edits expire ~48h after dummy creation, so batches
+# are small and must finish the same day; see
+# docs/SLOT-APPEND-2026-12-23.md before dispatching.
+#
+# Guards: confirm APPEND-PRATHAM-SLOTS, dry_run default true (no
+# secrets on dry), EXPECTED_DB_EPOCH repo variable required to
+# execute, GORI_SLOT_MODE=1 set only on execute, each job receives
+# ONLY its shard session, concurrency gori2-shard-<n> shared with
+# migrate/append so one session never runs twice. Budget 45m <
+# lease 60m < timeout 55m. No log artifacts (public repo B6).
+name: append-pratham-slots
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type APPEND-PRATHAM-SLOTS to run slot phase"
+        type: string
+        default: ""
+        required: true
+      dry_run:
+        description: "Dry-run (plan only, no secrets)"
+        type: boolean
+        default: true
+        required: true
+      phase:
+        description: "reserve (shard 0) | work (shards 0-4) | rollback (shards 0-4)"
+        type: choice
+        options: [reserve, work, rollback]
+        default: reserve
+        required: true
+      batch_id:
+        description: "Slot batch id, e.g. pilot10-a"
+        type: string
+        default: ""
+        required: true
+      pilot:
+        description: "Batch size 1..50 (reserve; work/rollback keep same value)"
+        type: string
+        default: "10"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+
+  slots-reserve:
+    name: slots reserve shard 0
+    if: inputs.phase == 'reserve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PHASE_RAW: ${{ inputs.phase }}
+      BATCH_RAW: ${{ inputs.batch_id }}
+      PILOT_RAW: ${{ inputs.pilot }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "2"
+    steps:
+      - name: Validate slot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM_RAW:-}" = "APPEND-PRATHAM-SLOTS" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM-SLOTS"; exit 1; }
+          [[ "${DRY_RUN_RAW:-true}" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PHASE_RAW:-}" =~ ^(reserve|work|rollback)$ ]] || { echo "::error::invalid phase"; exit 1; }
+          [[ "${BATCH_RAW:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::invalid batch_id"; exit 1; }
+          [[ "${PILOT_RAW:-}" =~ ^[0-9]+$ ]] && [ "$PILOT_RAW" -ge 1 ] && [ "$PILOT_RAW" -le 50 ] || { echo "::error::pilot must be 1..50"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required for execute"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+          echo "validated slots phase=$PHASE_RAW batch=$BATCH_RAW pilot=$PILOT_RAW shard=0 dry_run=$DRY_RUN_RAW"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run slot phase (shard 0 session only)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_0 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 0 --pilot "$PILOT_RAW" --topic 61731 --budget-minutes 45 --lease-minutes 60 --slot-phase "$PHASE_RAW" --slot-batch-id "$BATCH_RAW")
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            export GORI_SLOT_MODE=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+
+  slots-shard-0:
+    name: slots work/rollback shard 0
+    if: inputs.phase != 'reserve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PHASE_RAW: ${{ inputs.phase }}
+      BATCH_RAW: ${{ inputs.batch_id }}
+      PILOT_RAW: ${{ inputs.pilot }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "2"
+    steps:
+      - name: Validate slot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM_RAW:-}" = "APPEND-PRATHAM-SLOTS" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM-SLOTS"; exit 1; }
+          [[ "${DRY_RUN_RAW:-true}" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PHASE_RAW:-}" =~ ^(reserve|work|rollback)$ ]] || { echo "::error::invalid phase"; exit 1; }
+          [[ "${BATCH_RAW:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::invalid batch_id"; exit 1; }
+          [[ "${PILOT_RAW:-}" =~ ^[0-9]+$ ]] && [ "$PILOT_RAW" -ge 1 ] && [ "$PILOT_RAW" -le 50 ] || { echo "::error::pilot must be 1..50"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required for execute"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+          echo "validated slots phase=$PHASE_RAW batch=$BATCH_RAW pilot=$PILOT_RAW shard=0 dry_run=$DRY_RUN_RAW"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run slot phase (shard 0 session only)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_0 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 0 --pilot "$PILOT_RAW" --topic 61731 --budget-minutes 45 --lease-minutes 60 --slot-phase "$PHASE_RAW" --slot-batch-id "$BATCH_RAW")
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            export GORI_SLOT_MODE=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+
+  slots-shard-1:
+    name: slots work/rollback shard 1
+    if: inputs.phase != 'reserve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-1
+      cancel-in-progress: false
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PHASE_RAW: ${{ inputs.phase }}
+      BATCH_RAW: ${{ inputs.batch_id }}
+      PILOT_RAW: ${{ inputs.pilot }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "2"
+    steps:
+      - name: Validate slot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM_RAW:-}" = "APPEND-PRATHAM-SLOTS" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM-SLOTS"; exit 1; }
+          [[ "${DRY_RUN_RAW:-true}" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PHASE_RAW:-}" =~ ^(reserve|work|rollback)$ ]] || { echo "::error::invalid phase"; exit 1; }
+          [[ "${BATCH_RAW:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::invalid batch_id"; exit 1; }
+          [[ "${PILOT_RAW:-}" =~ ^[0-9]+$ ]] && [ "$PILOT_RAW" -ge 1 ] && [ "$PILOT_RAW" -le 50 ] || { echo "::error::pilot must be 1..50"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required for execute"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+          echo "validated slots phase=$PHASE_RAW batch=$BATCH_RAW pilot=$PILOT_RAW shard=1 dry_run=$DRY_RUN_RAW"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run slot phase (shard 1 session only)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_1 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 1 --pilot "$PILOT_RAW" --topic 61731 --budget-minutes 45 --lease-minutes 60 --slot-phase "$PHASE_RAW" --slot-batch-id "$BATCH_RAW")
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            export GORI_SLOT_MODE=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+
+  slots-shard-2:
+    name: slots work/rollback shard 2
+    if: inputs.phase != 'reserve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PHASE_RAW: ${{ inputs.phase }}
+      BATCH_RAW: ${{ inputs.batch_id }}
+      PILOT_RAW: ${{ inputs.pilot }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "2"
+    steps:
+      - name: Validate slot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM_RAW:-}" = "APPEND-PRATHAM-SLOTS" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM-SLOTS"; exit 1; }
+          [[ "${DRY_RUN_RAW:-true}" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PHASE_RAW:-}" =~ ^(reserve|work|rollback)$ ]] || { echo "::error::invalid phase"; exit 1; }
+          [[ "${BATCH_RAW:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::invalid batch_id"; exit 1; }
+          [[ "${PILOT_RAW:-}" =~ ^[0-9]+$ ]] && [ "$PILOT_RAW" -ge 1 ] && [ "$PILOT_RAW" -le 50 ] || { echo "::error::pilot must be 1..50"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required for execute"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+          echo "validated slots phase=$PHASE_RAW batch=$BATCH_RAW pilot=$PILOT_RAW shard=2 dry_run=$DRY_RUN_RAW"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run slot phase (shard 2 session only)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_2 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 2 --pilot "$PILOT_RAW" --topic 61731 --budget-minutes 45 --lease-minutes 60 --slot-phase "$PHASE_RAW" --slot-batch-id "$BATCH_RAW")
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            export GORI_SLOT_MODE=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+
+  slots-shard-3:
+    name: slots work/rollback shard 3
+    if: inputs.phase != 'reserve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-3
+      cancel-in-progress: false
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PHASE_RAW: ${{ inputs.phase }}
+      BATCH_RAW: ${{ inputs.batch_id }}
+      PILOT_RAW: ${{ inputs.pilot }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "2"
+    steps:
+      - name: Validate slot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM_RAW:-}" = "APPEND-PRATHAM-SLOTS" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM-SLOTS"; exit 1; }
+          [[ "${DRY_RUN_RAW:-true}" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PHASE_RAW:-}" =~ ^(reserve|work|rollback)$ ]] || { echo "::error::invalid phase"; exit 1; }
+          [[ "${BATCH_RAW:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::invalid batch_id"; exit 1; }
+          [[ "${PILOT_RAW:-}" =~ ^[0-9]+$ ]] && [ "$PILOT_RAW" -ge 1 ] && [ "$PILOT_RAW" -le 50 ] || { echo "::error::pilot must be 1..50"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required for execute"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+          echo "validated slots phase=$PHASE_RAW batch=$BATCH_RAW pilot=$PILOT_RAW shard=3 dry_run=$DRY_RUN_RAW"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run slot phase (shard 3 session only)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_3 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 3 --pilot "$PILOT_RAW" --topic 61731 --budget-minutes 45 --lease-minutes 60 --slot-phase "$PHASE_RAW" --slot-batch-id "$BATCH_RAW")
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            export GORI_SLOT_MODE=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+
+  slots-shard-4:
+    name: slots work/rollback shard 4
+    if: inputs.phase != 'reserve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-4
+      cancel-in-progress: false
+    env:
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PHASE_RAW: ${{ inputs.phase }}
+      BATCH_RAW: ${{ inputs.batch_id }}
+      PILOT_RAW: ${{ inputs.pilot }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "2"
+    steps:
+      - name: Validate slot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM_RAW:-}" = "APPEND-PRATHAM-SLOTS" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM-SLOTS"; exit 1; }
+          [[ "${DRY_RUN_RAW:-true}" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PHASE_RAW:-}" =~ ^(reserve|work|rollback)$ ]] || { echo "::error::invalid phase"; exit 1; }
+          [[ "${BATCH_RAW:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::invalid batch_id"; exit 1; }
+          [[ "${PILOT_RAW:-}" =~ ^[0-9]+$ ]] && [ "$PILOT_RAW" -ge 1 ] && [ "$PILOT_RAW" -le 50 ] || { echo "::error::pilot must be 1..50"; exit 1; }
+          if [ "$DRY_RUN_RAW" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH required for execute"; exit 1; fi
+          echo "DRY_RUN=$DRY_RUN_RAW" >> "$GITHUB_ENV"
+          echo "validated slots phase=$PHASE_RAW batch=$BATCH_RAW pilot=$PILOT_RAW shard=4 dry_run=$DRY_RUN_RAW"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Run slot phase (shard 4 session only)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_4 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 4 --pilot "$PILOT_RAW" --topic 61731 --budget-minutes 45 --lease-minutes 60 --slot-phase "$PHASE_RAW" --slot-batch-id "$BATCH_RAW")
+          if [ "$DRY_RUN" = "false" ]; then
+            export GORI_EXECUTE_CONFIRM=1
+            export GORI_SLOT_MODE=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
