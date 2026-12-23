@@ -249,7 +249,8 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
         return ledger, msgs
 
     def _reserve(self, ledger, msgs, batch="pilot10-a", pilot=10,
-                 transport=None, epoch="e1"):
+                 transport=None, epoch="e1", budget_minutes=45,
+                 sleeper=None, clock=None):
         from types import SimpleNamespace
         from gori_deploy.slot_cli import execute_slots
         by_id = {m.old_msg_id: m for m in msgs}
@@ -263,13 +264,15 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
 
         args = SimpleNamespace(
             slot_phase="reserve", topic=TOPIC, pilot=pilot, shard=0,
-            slot_batch_id=batch, budget_minutes=45, lease_minutes=60)
+            slot_batch_id=batch, budget_minutes=budget_minutes,
+            lease_minutes=60)
         logs = []
         code = execute_slots(
             args, ledger, transport or Transport(),
             [{"topic_root": TOPIC, "closed": 1, "allowed": 1,
               "dest_topic_id": DEST}], epoch,
-            lambda event, **kw: logs.append((event, kw)))
+            lambda event, **kw: logs.append((event, kw)),
+            sleeper=sleeper, clock=clock)
         return code, logs
 
     def test_parked_retry_due_head_reserves_strict_prefix(self):
@@ -463,6 +466,180 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
             "WHERE topic_root=?", (TOPIC,))
         self.assertIsNone(ledger.claim(TOPIC, "wave", 3600, 2700))
         self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+
+    # -- reserve FloodWait (live: 3-4s during dest marker search
+    # exited 3 slot_alarm; topic open/released, counts unchanged,
+    # reserve simply lost). Fetch/search are read-only and
+    # pre-manifest, so sleep+retry bounded, exhaustion exit 2.
+
+    def _fake_time(self):
+        sleeps, now = [], [1000000.0]
+
+        def sleeper(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+        return sleeps, sleeper, lambda: now[0]
+
+    def _flood_transport(self, msgs, fetch_script=(),
+                         search_script=(), search_always=None):
+        by_id = {m.old_msg_id: m for m in msgs}
+        fetch_script, search_script = (list(fetch_script),
+                                       list(search_script))
+
+        class Transport:
+            def fetch_source_messages(self, topic_root, ids):
+                if fetch_script:
+                    raise fetch_script.pop(0)
+                return [by_id[i] for i in ids if i in by_id]
+
+            def search_dest(self, dest_topic_id, marker_prefix=""):
+                if search_always is not None:
+                    raise search_always
+                if search_script:
+                    raise search_script.pop(0)
+                return []
+        return Transport()
+
+    def _assert_open_released(self, ledger):
+        topic = ledger.topic(TOPIC)
+        self.assertEqual(topic["status"], "open", topic)
+        self.assertIsNone(topic["claimed_by"], topic)
+        self.assertIsNone(topic["lease_expires_at"], topic)
+
+    def test_reserve_search_flood_sleeps_retries_reserves(self):
+        # The live shape: marker search floods 3s, then 4s.
+        ledger, msgs = self._setup(retry_after=1.0)
+        sleeps, sleeper, clock = self._fake_time()
+        code, logs = self._reserve(
+            ledger, msgs, sleeper=sleeper, clock=clock,
+            transport=self._flood_transport(
+                msgs, search_script=[FloodWaitError(3),
+                                     FloodWaitError(4)]))
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(sleeps, [4.0, 5.0])  # wait + 1s buffer
+        waits = [kw for e, kw in logs
+                 if e == "slot_reserve_flood_wait"]
+        self.assertEqual([w["what"] for w in waits],
+                         ["search_dest", "search_dest"])
+        self.assertEqual([w["cumulative_s"] for w in waits],
+                         [4.0, 9.0])
+        self.assertFalse(any(e == "slot_alarm" for e, _ in logs),
+                         logs)
+        self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+        self._assert_open_released(ledger)
+
+    def test_reserve_fetch_and_search_share_flood_budget(self):
+        ledger, msgs = self._setup(retry_after=1.0)
+        sleeps, sleeper, clock = self._fake_time()
+        code, logs = self._reserve(
+            ledger, msgs, sleeper=sleeper, clock=clock,
+            transport=self._flood_transport(
+                msgs, fetch_script=[FloodWaitError(2)],
+                search_script=[FloodWaitError(2)]))
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(sleeps, [3.0, 3.0])
+        waits = [kw for e, kw in logs
+                 if e == "slot_reserve_flood_wait"]
+        # Cumulative does not reset between fetch and search.
+        self.assertEqual([(w["what"], w["cumulative_s"])
+                          for w in waits],
+                         [("fetch", 3.0), ("search_dest", 6.0)])
+        self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+        self._assert_open_released(ledger)
+
+    def test_reserve_flood_cap_exhaustion_transient_then_retry(self):
+        # 200s floods: first sleeps 201 (<=300 cap), second would
+        # reach 402 cumulative -> refuse WITHOUT sleeping, exit 2
+        # transient (never alarm), counts/statuses unchanged.
+        ledger, msgs = self._setup(retry_after=1.0)
+        sleeps, sleeper, clock = self._fake_time()
+        code, logs = self._reserve(
+            ledger, msgs, sleeper=sleeper, clock=clock,
+            transport=self._flood_transport(
+                msgs, search_always=FloodWaitError(200)))
+        self.assertEqual(code, 2, logs)
+        self.assertEqual(sleeps, [201.0])
+        self.assertTrue(any(
+            e == "slot_reserve_transient"
+            and "cumulative reserve flood" in kw.get("error", "")
+            and kw.get("flood_total_s") == 201.0
+            and kw.get("flood_waits") == 1 for e, kw in logs), logs)
+        self.assertFalse(any(e == "slot_alarm" for e, _ in logs),
+                         logs)
+        self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+        self.assertEqual(ledger.upload(TOPIC, 64540)["status"],
+                         "parked")
+        self.assertTrue(all(
+            ledger.upload(TOPIC, m.old_msg_id)["status"] == "pending"
+            for m in msgs[1:]))
+        self._assert_open_released(ledger)
+        # Retryable for real: same reserve now succeeds.
+        sleeps, sleeper, clock = self._fake_time()
+        code, logs = self._reserve(ledger, msgs, sleeper=sleeper,
+                                   clock=clock)
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+        self._assert_open_released(ledger)
+
+    def test_reserve_flood_deadline_bound_before_cap(self):
+        # 1-minute budget: first 30s flood sleeps 31, second would
+        # end at +62 past the +60 deadline (cumulative 62 is far
+        # under the 300 cap, so the deadline is the binding bound).
+        ledger, msgs = self._setup(retry_after=1.0)
+        sleeps, sleeper, clock = self._fake_time()
+        code, logs = self._reserve(
+            ledger, msgs, budget_minutes=1, sleeper=sleeper,
+            clock=clock,
+            transport=self._flood_transport(
+                msgs, search_always=FloodWaitError(30)))
+        self.assertEqual(code, 2, logs)
+        self.assertEqual(sleeps, [31.0])
+        self.assertTrue(any(
+            e == "slot_reserve_transient"
+            and "deadline" in kw.get("error", "")
+            for e, kw in logs), logs)
+        self.assertFalse(any(e == "slot_alarm" for e, _ in logs),
+                         logs)
+        self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+        self._assert_open_released(ledger)
+
+    def test_reserve_flood_malformed_huge_and_storm_refuse(self):
+        # Malformed waits and a single wait over the cap refuse
+        # without sleeping at all; a zero-wait storm is bounded by
+        # the waits cap. All exit 2 transient, never alarm.
+        for label, seconds in (("nan", float("nan")),
+                               ("inf", float("inf")),
+                               ("negative", -1), ("bool", True),
+                               ("text", "3"), ("over_cap", 400)):
+            with self.subTest(case=label):
+                ledger, msgs = self._setup(retry_after=1.0)
+                sleeps, sleeper, clock = self._fake_time()
+                code, logs = self._reserve(
+                    ledger, msgs, sleeper=sleeper, clock=clock,
+                    transport=self._flood_transport(
+                        msgs,
+                        search_always=FloodWaitError(seconds)))
+                self.assertEqual(code, 2, logs)
+                self.assertEqual(sleeps, [])
+                self.assertFalse(
+                    any(e == "slot_alarm" for e, _ in logs), logs)
+                self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+                self._assert_open_released(ledger)
+        ledger, msgs = self._setup(retry_after=1.0)
+        sleeps, sleeper, clock = self._fake_time()
+        code, logs = self._reserve(
+            ledger, msgs, sleeper=sleeper, clock=clock,
+            transport=self._flood_transport(
+                msgs, search_always=FloodWaitError(0)))
+        self.assertEqual(code, 2, logs)
+        self.assertEqual(sleeps, [1.0] * 100)
+        self.assertTrue(any(
+            e == "slot_reserve_transient"
+            and "flood storm" in kw.get("error", "")
+            for e, kw in logs), logs)
+        self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+        self._assert_open_released(ledger)
 
 
 

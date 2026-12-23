@@ -26,6 +26,18 @@ it is a no-op if a newer owner superseded this claim: it can
 never clear someone else's lease. Quarantine semantics (unledgered
 sends in flight) simply do not exist in reserve.
 
+FloodWait on the reserve fetch / dest marker search is likewise
+not an alarm (live: 3-4s flood during marker search exited 3
+slot_alarm, topic correctly open/released, counts unchanged --
+the work was simply lost). Both read-only calls sleep the flood
+(+1s buffer, as engine verify does) and retry, sharing ONE
+cumulative budget across fetch + every search: at most
+RESERVE_FLOOD_CAP_S slept and RESERVE_FLOOD_MAX_WAITS waits, and
+never sleeping past the wave deadline. Exhaustion / malformed /
+storm is a transient refusal (exit 2, slot_reserve_transient),
+still pre-manifest/pre-intent, so counts are unchanged and the
+topic releases open for a later retry.
+
 work (each shard): claim the (batch, shard) range, fetch own
 source messages, create own dummies in turn order, barrier, edit
 own dummies in parallel with the other shard jobs.
@@ -37,10 +49,12 @@ must include the edited rows too, or re-append order breaks.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 
-from gori_fixed.models import FencingError, HeadOfLineError, LeaseLost
+from gori_fixed.models import (FencingError, FloodWaitError,
+                               HeadOfLineError, LeaseLost)
 from gori_fixed.slots import (SlotConfig, SlotEngine,
                               slot_ineligible_reason)
 
@@ -55,8 +69,74 @@ def _fetch(transport, topic_root, ids):
     return transport.fetch_source_messages(topic_root, ids), [], []
 
 
+# Reserve flood budget, shared across the fetch and every dest
+# marker search in one reserve (a per-call reset would let a
+# 50-candidate batch sleep 50x the cap; the wave deadline is the
+# other bound). 300s matches engine verify's per-search ceiling:
+# a longer flood is a retry-later refusal, not a claim held open.
+RESERVE_FLOOD_CAP_S = 300.0
+RESERVE_FLOOD_MAX_WAITS = 100   # zero/short-flood storm breaker
+
+
+class _ReserveFloodExhausted(RuntimeError):
+    """Reserve flood budget spent / malformed / storm. Transient
+    exit-2 refusal, never slot_alarm: nothing was sent or
+    ledgered yet, so a later reserve retry is the whole fix."""
+
+
+def _reserve_flood_retry(call, what, state, deadline, log,
+                         sleeper, clock):
+    """Run one read-only reserve call, sleeping out FloodWaits.
+
+    `state` ({total_s, waits}) is shared by every reserve call so
+    the cap is cumulative. Sleeps seconds+1 (buffer against
+    re-flooding on a truncated wait, as engine verify does) and
+    counts the full sleep toward cap and deadline. Refuses --
+    without sleeping -- when the wait is malformed, would exceed
+    the cumulative cap, is a storm, or would end past `deadline`:
+    a partial sleep only re-floods, and holding the claim for a
+    long flood blocks work shards for no benefit."""
+    while True:
+        try:
+            return call()
+        except FloodWaitError as exc:
+            seconds = exc.seconds
+            if isinstance(seconds, bool) or not isinstance(
+                    seconds, (int, float)) \
+                    or not math.isfinite(seconds) or seconds < 0:
+                raise _ReserveFloodExhausted(
+                    f"malformed flood wait {seconds!r} during "
+                    f"reserve {what}; refusing to sleep/retry"
+                ) from None
+            sleep_s = float(seconds) + 1.0
+            waits = state["waits"] + 1
+            total_s = state["total_s"] + sleep_s
+            if waits > RESERVE_FLOOD_MAX_WAITS:
+                raise _ReserveFloodExhausted(
+                    f"flood storm during reserve {what} "
+                    f"(>{RESERVE_FLOOD_MAX_WAITS} waits, "
+                    f"{state['total_s']:.0f}s slept); retry later"
+                ) from None
+            if total_s > RESERVE_FLOOD_CAP_S:
+                raise _ReserveFloodExhausted(
+                    f"cumulative reserve flood {total_s:.0f}s "
+                    f"would exceed cap {RESERVE_FLOOD_CAP_S:.0f}s "
+                    f"during {what} (wait {seconds}s); retry later"
+                ) from None
+            if clock() + sleep_s > deadline:
+                raise _ReserveFloodExhausted(
+                    f"reserve flood wait {seconds}s during {what} "
+                    "would sleep past the wave deadline; "
+                    "retry later") from None
+            state["waits"], state["total_s"] = waits, total_s
+            log("slot_reserve_flood_wait", phase="reserve", what=what,
+                wait_s=float(seconds), sleep_s=sleep_s,
+                cumulative_s=total_s, waits=waits)
+            sleeper(sleep_s)
+
+
 def execute_slots(args, ledger, transport, topic_entries,
-                  expected_epoch, log):
+                  expected_epoch, log, sleeper=None, clock=None):
     from .cli import Heartbeat, split_strict_prefix
     phase = args.slot_phase
     topic_root = args.topic
@@ -70,7 +150,9 @@ def execute_slots(args, ledger, transport, topic_entries,
         return 2
     dest_topic_id = entry["dest_topic_id"]
     budget_s, lease_s = args.budget_minutes * 60, args.lease_minutes * 60
-    deadline = time.time() + budget_s
+    sleeper = time.sleep if sleeper is None else sleeper
+    clock = time.time if clock is None else clock
+    deadline = clock() + budget_s
     shard = int(args.shard)
     worker_id = f"slot-shard-{shard}-{os.getpid()}"
     if hasattr(transport, "set_wave_deadline"):
@@ -87,6 +169,8 @@ def execute_slots(args, ledger, transport, topic_entries,
             return 2
         hb = Heartbeat(ledger, claim, lease_s)
         hb.start()
+        # One cumulative flood budget for fetch + all searches.
+        flood_state = {"total_s": 0.0, "waits": 0}
         try:
             ledger.assert_epoch(expected_epoch)
             # Strict unsettled prefix, status-aware. The old code
@@ -98,7 +182,7 @@ def execute_slots(args, ledger, transport, topic_entries,
             # refusal (dest-marker hit / reserve HeadOfLine).
             # Group siblings by old_msg_id: any sibling holding a
             # dest id, or parked not-due, blocks that id.
-            now = time.time()
+            now = clock()
             by_old = {}
             for r in ledger.pending_uploads(
                     topic_root, limit=min(500, args.pilot + 11)):
@@ -140,7 +224,9 @@ def execute_slots(args, ledger, transport, topic_entries,
                 return 2
             if hasattr(ledger, "register_expected_ids"):
                 ledger.register_expected_ids(claim, ids)
-            fetched, missing, wrong = _fetch(transport, topic_root, ids)
+            fetched, missing, wrong = _reserve_flood_retry(
+                lambda: _fetch(transport, topic_root, ids),
+                "fetch", flood_state, deadline, log, sleeper, clock)
             prefix, missing_head, reason, _extra = split_strict_prefix(
                 topic_root, ids, fetched, missing, wrong)
             batch = []
@@ -159,9 +245,12 @@ def execute_slots(args, ledger, transport, topic_entries,
             # No real copy / dummy may already exist for a candidate:
             # slotting beside one duplicates content in dest.
             for m in batch:
-                hits = transport.search_dest(
-                    dest_topic_id,
-                    marker_prefix=m.idempotency_key[:16])
+                hits = _reserve_flood_retry(
+                    lambda m=m: transport.search_dest(
+                        dest_topic_id,
+                        marker_prefix=m.idempotency_key[:16]),
+                    "search_dest", flood_state, deadline, log,
+                    sleeper, clock)
                 if hits:
                     log("slot_reserve_refused", topic_root=topic_root,
                         old_msg_id=m.old_msg_id,
@@ -190,6 +279,17 @@ def execute_slots(args, ledger, transport, topic_entries,
             log("slot_alarm", phase=phase,
                 error=f"{type(exc).__name__}: {exc}")
             return 3
+        except (_ReserveFloodExhausted, FloodWaitError) as exc:
+            # Flood budget spent (or a flood escaping a future
+            # unwrapped read): expected Telegram throttling, not
+            # an alarm. Pre-manifest/pre-intent, so counts are
+            # unchanged; finally releases open for a later retry.
+            log("slot_reserve_transient", phase=phase,
+                topic_root=topic_root,
+                error=f"{type(exc).__name__}: {exc}",
+                flood_total_s=flood_state["total_s"],
+                flood_waits=flood_state["waits"])
+            return 2
         except (ConnectionError, TimeoutError, OSError) as exc:
             # Transient fetch/search failure, pre-send by
             # construction: retryable park outcome, no quarantine.
@@ -268,7 +368,8 @@ def execute_slots(args, ledger, transport, topic_entries,
                       if m.topic_root == topic_root}
         if phase == "work":
             engine = SlotEngine(ledger, transport, SlotConfig(
-                shard_count=5, flood_cap_s=budget_s))
+                shard_count=5, flood_cap_s=budget_s),
+                sleeper=sleeper, clock=clock)
             result = engine.work_shard(
                 slot_claim, dest_topic_id, msgs_by_id,
                 deadline=deadline)
