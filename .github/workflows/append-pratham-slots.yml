@@ -75,7 +75,7 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "2"
+      GORI_PARALLEL_CONNECTIONS: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -145,7 +145,7 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "2"
+      GORI_PARALLEL_CONNECTIONS: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -215,7 +215,7 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "2"
+      GORI_PARALLEL_CONNECTIONS: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -285,7 +285,7 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "2"
+      GORI_PARALLEL_CONNECTIONS: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -355,7 +355,7 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "2"
+      GORI_PARALLEL_CONNECTIONS: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -425,7 +425,7 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "2"
+      GORI_PARALLEL_CONNECTIONS: "1"
     steps:
       - name: Validate slot guards
         shell: bash
