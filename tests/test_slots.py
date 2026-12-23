@@ -248,7 +248,8 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
         ledger.release(claim, flush_confirmed=True, now=1001.0)
         return ledger, msgs
 
-    def _reserve(self, ledger, msgs, batch="pilot10-a", pilot=10):
+    def _reserve(self, ledger, msgs, batch="pilot10-a", pilot=10,
+                 transport=None, epoch="e1"):
         from types import SimpleNamespace
         from gori_deploy.slot_cli import execute_slots
         by_id = {m.old_msg_id: m for m in msgs}
@@ -265,9 +266,9 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
             slot_batch_id=batch, budget_minutes=45, lease_minutes=60)
         logs = []
         code = execute_slots(
-            args, ledger, Transport(),
+            args, ledger, transport or Transport(),
             [{"topic_root": TOPIC, "closed": 1, "allowed": 1,
-              "dest_topic_id": DEST}], "e1",
+              "dest_topic_id": DEST}], epoch,
             lambda event, **kw: logs.append((event, kw)))
         return code, logs
 
@@ -347,6 +348,122 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
                         now=2001.0)
                 self.assertIn("parked_not_due", str(ctx.exception))
                 self.assertEqual(ledger.slot_rows("pilot3-a"), [])
+
+    def test_reserve_failures_never_quarantine_or_retain_lease(self):
+        # Live regression (slot-shard-0-2493, fencing 15): a reserve
+        # failure released unconfirmed -> status quarantined with
+        # claimed_by/lease retained, and every retry slot_not_claimed
+        # forever (claim CAS excludes quarantined even post-expiry).
+        # Reserve sends nothing on any path, so transient, fencing
+        # (epoch), generic and validation failures must all release
+        # flush-confirmed: status open, claim/lease cleared, and an
+        # immediate retry reserve succeeds.
+        def fetch_boom(msgs):
+            class T:
+                def fetch_source_messages(self, topic_root, ids):
+                    raise ConnectionError("disconnected")
+                def search_dest(self, dest_topic_id, marker_prefix=""):
+                    return []
+            return T()
+
+        def search_boom(msgs):
+            by_id = {m.old_msg_id: m for m in msgs}
+            class T:
+                def fetch_source_messages(self, topic_root, ids):
+                    return [by_id[i] for i in ids if i in by_id]
+                def search_dest(self, dest_topic_id, marker_prefix=""):
+                    raise RuntimeError("search exploded")
+            return T()
+
+        cases = [
+            # (name, kwargs-builder, expected code)
+            ("fetch_connection", lambda msgs: {
+                "transport": fetch_boom(msgs)}, 2),
+            ("search_generic", lambda msgs: {
+                "transport": search_boom(msgs)}, 3),
+            ("epoch_fencing_live_claim", lambda msgs: {
+                "epoch": "wrong-epoch"}, 3),
+            ("invalid_batch_id", lambda msgs: {
+                "batch": "../x"}, 3),
+        ]
+        for name, build, want in cases:
+            with self.subTest(case=name):
+                ledger, msgs = self._setup(retry_after=1.0)
+                code, logs = self._reserve(ledger, msgs, **build(msgs))
+                self.assertEqual(code, want, logs)
+                topic = ledger.topic(TOPIC)
+                self.assertEqual(topic["status"], "open", topic)
+                self.assertIsNone(topic["claimed_by"], topic)
+                self.assertIsNone(topic["lease_expires_at"], topic)
+                self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+                # Retry is claimable and reserves (no frozen topic).
+                code, logs = self._reserve(ledger, msgs)
+                self.assertEqual(code, 0, logs)
+                self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+                topic = ledger.topic(TOPIC)
+                self.assertEqual(topic["status"], "open", topic)
+                self.assertIsNone(topic["claimed_by"], topic)
+
+    def test_reserve_heartbeat_lost_success_no_quarantine(self):
+        # hb.lost (one transient heartbeat failure) used to flip
+        # even a SUCCESSFUL reserve to unconfirmed release:
+        # quarantined + lease retained, work shards blocked.
+        # Confirmed release is CAS-guarded, so heartbeat state
+        # must not gate it.
+        import gori_deploy.cli as cli_mod
+
+        class LostHeartbeat:
+            lost = True
+            def __init__(self, *a, **kw):
+                pass
+            def start(self):
+                pass
+            def stop(self):
+                pass
+
+        ledger, msgs = self._setup(retry_after=1.0)
+        orig = cli_mod.Heartbeat
+        cli_mod.Heartbeat = LostHeartbeat
+        try:
+            code, logs = self._reserve(ledger, msgs)
+        finally:
+            cli_mod.Heartbeat = orig
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+        topic = ledger.topic(TOPIC)
+        self.assertEqual(topic["status"], "open", topic)
+        self.assertIsNone(topic["claimed_by"], topic)
+        self.assertIsNone(topic["lease_expires_at"], topic)
+
+    def test_reserve_release_failure_surfaces_not_quarantine(self):
+        # Release itself failing (ledger down) must fail visibly
+        # and leave status claimed (lease-expiry backstop), never
+        # quarantined (which no expiry can heal).
+        ledger, msgs = self._setup(retry_after=1.0)
+        orig_release = ledger.release
+        def boom(claim, flush_confirmed, now=None):
+            raise RuntimeError("ledger down")
+        ledger.release = boom
+        try:
+            with self.assertRaises(RuntimeError):
+                self._reserve(ledger, msgs)
+        finally:
+            ledger.release = orig_release
+        topic = ledger.topic(TOPIC)
+        self.assertEqual(topic["status"], "claimed", topic)
+        self.assertTrue(
+            topic["claimed_by"].startswith("slot-shard-0-"), topic)
+        self.assertIsNotNone(topic["lease_expires_at"], topic)
+        # After lease expiry the topic is claimable again (slot
+        # rows exist, so this is via expiry + slot-row gate, not
+        # quarantine): simulate expiry, normal claim still refuses
+        # only because the batch is active.
+        ledger.db.execute(
+            "UPDATE topics SET lease_expires_at=1.0 "
+            "WHERE topic_root=?", (TOPIC,))
+        self.assertIsNone(ledger.claim(TOPIC, "wave", 3600, 2700))
+        self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+
 
 
 class SlotEngineTest(unittest.TestCase):

@@ -12,10 +12,19 @@ the batch (trim/refuse, never skip to the pending tail). Trim at
 the first slot-ineligible message, refuse if a real copy or dummy
 already exists in dest for any candidate, register the manifest,
 reserve the batch, release the topic claim. No dummy is created
-here (creator must be the editing shard), so a clean refusal has
-sent nothing and must release flush-confirmed: releasing
-unconfirmed quarantines the topic and every retry then fails
-slot_not_claimed with counts frozen (pilot10-a).
+here (creator must be the editing shard) and nothing is sent to
+dest on ANY reserve path (fetch/search are read-only;
+manifest/intent/reserve are ledger-only), so EVERY reserve exit
+-- clean refusal, epoch/fencing alarm, transient or unexpected
+exception, heartbeat loss, even a reserved batch -- releases
+flush-confirmed. Releasing unconfirmed quarantines the topic,
+retains claimed_by/lease, and every retry then fails
+slot_not_claimed forever (claim CAS excludes quarantined even
+after lease expiry; pilot10-a, then slot-shard-0-2493 fencing 15).
+Confirmed release is CAS-guarded on claimed_by+fencing_token, so
+it is a no-op if a newer owner superseded this claim: it can
+never clear someone else's lease. Quarantine semantics (unledgered
+sends in flight) simply do not exist in reserve.
 
 work (each shard): claim the (batch, shard) range, fetch own
 source messages, create own dummies in turn order, barrier, edit
@@ -78,7 +87,6 @@ def execute_slots(args, ledger, transport, topic_entries,
             return 2
         hb = Heartbeat(ledger, claim, lease_s)
         hb.start()
-        flush = False
         try:
             ledger.assert_epoch(expected_epoch)
             # Strict unsettled prefix, status-aware. The old code
@@ -123,14 +131,12 @@ def execute_slots(args, ledger, transport, topic_entries,
             if blocked and not ids:
                 log("slot_reserve_refused", topic_root=topic_root,
                     head=blocked[0], reason=blocked[1])
-                flush = not hb.lost
                 return 2
             if blocked:
                 log("slot_batch_trimmed", at=blocked[0],
                     reason=blocked[1], kept=len(ids))
             if not ids:
                 log("slot_reserve_empty", topic_root=topic_root)
-                flush = not hb.lost
                 return 2
             if hasattr(ledger, "register_expected_ids"):
                 ledger.register_expected_ids(claim, ids)
@@ -149,7 +155,6 @@ def execute_slots(args, ledger, transport, topic_entries,
                 log("slot_reserve_refused", topic_root=topic_root,
                     head=ids[0],
                     reason=reason or "head slot-ineligible")
-                flush = not hb.lost
                 return 2
             # No real copy / dummy may already exist for a candidate:
             # slotting beside one duplicates content in dest.
@@ -162,7 +167,6 @@ def execute_slots(args, ledger, transport, topic_entries,
                         old_msg_id=m.old_msg_id,
                         reason="dest already has marker copy/dummy; "
                                "adopt/repair via normal wave first")
-                    flush = not hb.lost
                     return 2
             ledger.register_manifest(claim, batch)
             # Intent rows must exist before reserve (ledger-first).
@@ -170,25 +174,61 @@ def execute_slots(args, ledger, transport, topic_entries,
                 ledger.begin_intent(claim, m)
             info = ledger.reserve_slot_batch(
                 claim, args.slot_batch_id, batch, shard_count=5)
-            flush = not hb.lost
             log("slot_reserved", **info)
             return 0
         except HeadOfLineError as exc:
             # Clean refusal: reserve sends nothing to dest, and
             # manifest/intent registration is ledgered + idempotent.
-            # Release flush-confirmed (unless the lease was lost)
-            # or the topic quarantines and no retry can ever claim.
             log("slot_alarm", phase=phase,
                 error=f"{type(exc).__name__}: {exc}")
-            flush = not hb.lost
             return 3
         except (FencingError, LeaseLost) as exc:
+            # Includes assert_epoch: FencingError while this claim
+            # is still the live owner. Finally still releases
+            # flush-confirmed (CAS no-op if truly superseded);
+            # unconfirmed here quarantined a healthy topic.
             log("slot_alarm", phase=phase,
                 error=f"{type(exc).__name__}: {exc}")
+            return 3
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            # Transient fetch/search failure, pre-send by
+            # construction: retryable park outcome, no quarantine.
+            log("slot_reserve_transient", phase=phase,
+                topic_root=topic_root,
+                error=f"{type(exc).__name__}: {exc}")
+            return 2
+        except Exception as exc:  # noqa: BLE001 - must not quarantine
+            # Unexpected (ledger/Turso error, invalid batch id,
+            # transport bug): reserve sent nothing, so alarm +
+            # confirmed release in finally, never quarantine. An
+            # ambiguous reserve_slot_batch write may still have
+            # landed: check slot_batches/slot_rows before any
+            # re-reserve (landed batch -> work/rollback, and a
+            # re-reserve correctly gets slot_not_claimed).
+            log("slot_alarm", phase=phase, topic_root=topic_root,
+                error=f"{type(exc).__name__}: {exc}",
+                detail="reserve sent nothing; check slot batch "
+                       "state before re-reserve")
             return 3
         finally:
             hb.stop()
-            ledger.release(claim, flush_confirmed=flush)
+            try:
+                ledger.release(claim, flush_confirmed=True)
+            except Exception as exc:  # noqa: BLE001 - surface it
+                # Release itself failed (ledger down after its own
+                # idempotent retries): status stays 'claimed', NOT
+                # quarantined, so lease expiry is the backstop and
+                # the topic is claimable again after it. Log +
+                # raise so the job fails visibly instead of
+                # reporting a reserve whose lease still blocks
+                # work shards / retries until expiry.
+                log("slot_release_failed", phase=phase,
+                    topic_root=topic_root,
+                    worker_id=claim.worker_id,
+                    fencing_token=claim.fencing_token,
+                    lease_expires_at=claim.lease_expires_at,
+                    error=f"{type(exc).__name__}: {exc}")
+                raise
 
     # work / rollback: per-(batch, shard) claim, no topic claim.
     slot_claim = ledger.claim_slot_shard(
