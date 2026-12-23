@@ -39,7 +39,10 @@ DROP INDEX IF EXISTS topics_claim;
 --    topic_create_intents destroys head-of-line and topic-create
 --    state; export them first if any fixed-system wave has run.
 --    dispatch_lock is pure coordination state and safe to drop once
---    every door is stopped.
+--    every door is stopped; its last_dispatch/last_shards/
+--    last_results Worker columns go with it (no data loss: they only
+--    record the most recent dispatch wave for interval suppression
+--    and status, and a recreated lock starts NULL = never).
 DROP TABLE IF EXISTS dispatch_lock;
 DROP TABLE IF EXISTS source_manifest;
 DROP TABLE IF EXISTS topic_create_intents;
@@ -56,5 +59,8 @@ DELETE FROM meta WHERE key IN ('db_epoch', 'epoch', 'schema_version');
 --    uploads: idempotency_key, fencing_token, attempts, placeholder,
 --             park_reason, retry_after, media_kind, file_name, size,
 --             caption, fingerprint, updated_at, worker_id
+--    dispatch_lock last_dispatch/last_shards/last_results: dropped
+--             with the table in section 2; if the table is kept
+--             instead, leave the columns (nullable, legacy-safe).
 --    (whichever of these the runner actually added; pre-existing
 --    legacy columns must never be dropped by rollback.)

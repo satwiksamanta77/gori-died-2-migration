@@ -69,6 +69,12 @@ class EngineConfig:
     expected_author_id: object = None  # migration account/bot id (F7);
     # when set + adapter fills DestMessage.author_id, copies by any
     # other author are never adopted (marker is predictable)
+    expected_fingerprint_counts: object = None
+    # B2 slice guarding: full-topic expected fingerprint multiset
+    # (ledger.expected_fingerprint_counts) when `messages` is only a
+    # slice of the topic. Guard/completeness excess alarms judge
+    # against this, not the slice, so settled legit repeats outside
+    # the slice never false-alarm. None = messages is the full list.
 
     def __post_init__(self):
         for name in ("lease_seconds", "budget_seconds",
@@ -91,6 +97,16 @@ class EngineConfig:
                 or not isinstance(self.expected_author_id, int)
                 or self.expected_author_id <= 0):
             raise ValueError("expected_author_id must be a positive int")
+        if self.expected_fingerprint_counts is not None:
+            if not isinstance(self.expected_fingerprint_counts, dict):
+                raise ValueError(
+                    "expected_fingerprint_counts must be a dict or None")
+            for fp, n in self.expected_fingerprint_counts.items():
+                if not isinstance(fp, str) or isinstance(n, bool) \
+                        or not isinstance(n, int) or n < 0:
+                    raise ValueError(
+                        "expected_fingerprint_counts values must be "
+                        ">= 0 ints keyed by fingerprint str")
         if self.budget_seconds >= self.lease_seconds:
             raise ValueError("budget must be < lease (old: 48 > 40)")
 
@@ -293,8 +309,11 @@ class Engine:
         try:
             rows = self.ledger.uploads_light(claim.topic_root)  # no captions
             dest = self.transport.list_dest(dest_topic_id)
-            rep = verify_completeness(claim.topic_root, messages, rows,
-                                      dest, dest_topic_id)
+            rep = verify_completeness(
+                claim.topic_root, messages, rows, dest, dest_topic_id,
+                expected_counts=self.cfg.expected_fingerprint_counts,
+                claimed_new_ids={r["new_msg_id"] for r in rows
+                                 if r.get("new_msg_id") is not None})
             # Holes in the registered manifest BEYOND this slice, and an
             # empty slice, can never be 'done' -- the verifier only sees
             # what it was handed.
@@ -307,8 +326,18 @@ class Engine:
             except Exception:
                 manifest_pending = []
             if manifest_pending or not messages:
+                # Pending beyond the slice = NOT DONE, not an alarm:
+                # a slice smaller than the topic with work beyond it
+                # is the normal append shape (B2). It must never park
+                # or alarm the slice that just processed cleanly.
                 rep.done = False
                 rep.fully_real = False
+                beyond = [i for i in manifest_pending
+                          if i not in {m.old_msg_id for m in messages}]
+                if beyond:
+                    result.warnings.append(
+                        f"manifest_pending_beyond_slice={len(beyond)} "
+                        f"first={beyond[0]}; topic not done, not an alarm")
             result.completeness = rep
             result.pending = sorted(set(rep.pending) | set(rep.missing)
                                     | set(rep.wrong_topic)
@@ -563,6 +592,8 @@ class Engine:
                           {r["new_msg_id"] for r in uploads_map.values()
                            if r["new_msg_id"] is not None},
                           alarm_excess=self.cfg.alarm_excess,
+                          alarm_expected_counts=(
+                              self.cfg.expected_fingerprint_counts),
                           expected_name_keys=Counter(
                               superseded_key(m.file_name) for m in messages
                               if m.kind == "media" and m.file_name),

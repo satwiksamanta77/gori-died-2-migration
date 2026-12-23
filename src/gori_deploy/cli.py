@@ -5,19 +5,37 @@ prints the exact plan (topic, pending count, first items, shard,
 session env NAME) from a plan snapshot and exits 0. A real run needs
 BOTH --execute and GORI_EXECUTE_CONFIRM=1 in the environment (the
 workflow sets the latter only when dry_run=false was chosen), plus
-every required secret NAME present. Secret values are never printed.
+every required secret NAME present and EXPECTED_DB_EPOCH set (the
+split-brain guard: asserted against the ledger before any claim and
+passed to the engine, which re-asserts in process; missing/blank =
+config exit 4, mismatch = fencing exit 3). Secret values are never
+printed.
 
 One process = one shard = one Telegram session. The workflow maps
 TELEGRAM_SESSION_<shard> into TELEGRAM_SESSION for that job only.
 Budget (45m) is strictly below lease (60m); validated at startup.
 Exit codes: 0 ok/dry-run, 2 parked (head-of-line, other topics may
 continue next wave), 3 loop alarm / fencing / lease lost, 4 config.
+
+B2 seam rules (pre-start audit): the manifest is registered from the
+ledger's pending ids BEFORE fetch, fetched ids are compared against
+requested ids, and the first absent/wrong-topic id parks the topic at
+that head -- only the strict prefix before it is processed, never
+past it. Batches never split a grouped_id album. Guard/completeness
+excess is judged against full-topic expected counts, so a slice
+smaller than the topic does not false-alarm on settled repeats, and
+pending beyond the slice is not-done, not an alarm. Discovery is
+plan-only here: --discover-plan <snapshot.json> prints the pure diff
+plan and writes nothing; apply is gated library-only (discovery.py),
+never wired into --execute (678-only v1 scope).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -46,10 +64,82 @@ SNAPSHOT_PLAN = [
 ]
 
 
+# --- Log redaction (B6, public repo) ---------------------------------
+# Actions logs on a public repo are world-readable, so log() itself
+# scrubs: secret-looking values/patterns, live env secret values, and
+# course content fields (caption/filename/title/message/text/note are
+# hashed, never printed). Callers still must not pass secret values;
+# this is the second line of defence, not permission to log them.
+_SENSITIVE_KEY = re.compile(
+    r"(?i)(token|secret|password|passwd|api[_-]?hash|authorization|"
+    r"cookie|credential|private[_-]?key|session(?!_env))")
+_CONTENT_KEY = re.compile(
+    r"(?i)^(caption|file_?name|title|message|text|note|body)$")
+_SECRET_ENV_NAME = re.compile(
+    r"(?i)(TOKEN|SESSION|SECRET|PASSWORD|API_HASH|CREDENTIAL)")
+_LOG_PATTERNS = (
+    re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"),           # bot token
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),  # JWT
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"(?i)\b(token|session|secret|password|api[_-]?hash|"
+               r"authorization)\s*[:=]\s*\S+"),
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),                  # URL creds
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),                     # long hex
+    re.compile(r"\b[A-Za-z0-9+/_-]{40,}={0,2}\b"),           # long b64-ish
+)
+_MAX_LOG_STR = 300
+
+
+_FILENAME_IN_TEXT = re.compile(
+    r"[^\s\"']+\.(?:mp4|mkv|avi|mov|webm|pdf|zip|rar|mp3|m4a|ogg|"
+    r"jpg|jpeg|png|webp|gif|txt|docx?|xlsx?|pptx?)\b", re.I)
+
+
+def _scrub_log_text(text):
+    text = str(text)
+    # Filenames embedded in free text (errors/reasons) are hashed too.
+    text = _FILENAME_IN_TEXT.sub(
+        lambda m: "<file sha256:%s>" % hashlib.sha256(
+            m.group(0).encode("utf-8", "replace")).hexdigest()[:12],
+        text)
+    for name, value in os.environ.items():
+        if (value and len(value) >= 8
+                and _SECRET_ENV_NAME.search(name)):
+            text = text.replace(value, "<redacted>")
+    for pat in _LOG_PATTERNS:
+        text = pat.sub("<redacted>", text)
+    if len(text) > _MAX_LOG_STR:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+        text = text[:_MAX_LOG_STR] + f"…<truncated sha256:{digest[:12]}>"
+    return text
+
+
+def redact_log_value(value, key=""):
+    """Return a log-safe copy of value (recursive for dict/list)."""
+    if key and _SENSITIVE_KEY.search(str(key)):
+        return "<redacted>"
+    if isinstance(value, dict):
+        return {str(k): redact_log_value(v, str(k))
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_log_value(v, key) for v in value]
+    if isinstance(value, str):
+        if key and _CONTENT_KEY.match(str(key)):
+            digest = hashlib.sha256(
+                value.encode("utf-8", "replace")).hexdigest()
+            return f"<{key} sha256:{digest[:12]} len={len(value)}>"
+        return _scrub_log_text(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _scrub_log_text(str(value))
+
+
 def log(event, **fields):
-    """Structured log line; callers must never pass secret values."""
-    print(json.dumps({"ts": round(time.time(), 3), "event": event,
-                      **fields}, sort_keys=True), flush=True)
+    """Structured log line, redacted for public-repo Actions logs."""
+    safe = {k: redact_log_value(v, k) for k, v in fields.items()}
+    print(json.dumps({"ts": round(time.time(), 3),
+                      "event": _scrub_log_text(event), **safe},
+                     sort_keys=True), flush=True)
 
 
 def build_parser():
@@ -71,6 +161,10 @@ def build_parser():
                    help="dry-run plan file (list of topic dicts)")
     p.add_argument("--session-env", default="TELEGRAM_SESSION",
                    help="env NAME holding this shard's StringSession")
+    p.add_argument("--discover-plan", default="", metavar="SNAPSHOT_JSON",
+                   help="print discovery plan from a snapshot JSON "
+                        "(source_topics/source_messages/ledger_topics/"
+                        "ledger_uploads); writes NOTHING, no env/network")
     return p
 
 
@@ -86,6 +180,8 @@ def validate_args(args):
                 f"{args.lease_minutes}m (old system: 48 > 40)")
     if args.execute and args.dry_run:
         return "--execute and --dry-run are mutually exclusive"
+    if getattr(args, "discover_plan", "") and args.execute:
+        return "--discover-plan is plan-only and cannot combine with --execute"
     return ""
 
 
@@ -121,6 +217,146 @@ def dry_run(args):
           f"topics={len(plan)} pending={total} would_process={shown} "
           f"(pilot={args.pilot or 'all'}, batch={args.batch_size}). "
           "No sends, no writes, no session used.")
+    return 0
+
+
+# --- B2 seam helpers ---------------------------------------------------
+ALBUM_LOOKAHEAD = 11    # pending ids fetched past the cap to see an
+                        # album straddling the pilot/window boundary
+ALBUM_MAX_ITEMS = 100   # sanity cap: a grouped run larger than this
+                        # parks, never splits and never bulk-sends
+
+
+def split_strict_prefix(topic_root, requested_ids, fetched_msgs,
+                        missing_ids=(), wrong_topic_ids=()):
+    """Compare fetched vs requested; return (prefix, missing_head,
+    reason, extra_ids). Prefix = fetched messages for requested ids
+    strictly before the first absent/wrong-topic id, in requested
+    order. Anything at/past the hole is excluded even if fetched --
+    processing past a missing head is the middle-skip (B2)."""
+    missing_set, wrong_set = set(missing_ids), set(wrong_topic_ids)
+    by_id, extra = {}, []
+    requested = list(requested_ids)
+    requested_set = set(requested)
+    for m in fetched_msgs or []:
+        old = getattr(m, "old_msg_id", None)
+        if old not in requested_set:
+            extra.append(old)
+            continue
+        if getattr(m, "topic_root", None) != topic_root:
+            wrong_set.add(old)     # foreign message for a requested id
+            continue
+        if old not in by_id:       # duplicate fetch row: first wins
+            by_id[old] = m
+    prefix = []
+    for old in requested:
+        if old in by_id and old not in wrong_set:
+            prefix.append(by_id[old])
+            continue
+        reason = ("wrong_topic" if old in wrong_set
+                  else "absent" if old in missing_set
+                  else "absent_or_wrong_topic")
+        return prefix, old, reason, extra
+    return prefix, None, "", extra
+
+
+def trim_trailing_album(msgs):
+    """Split off a trailing grouped_id run. Returns (kept,
+    album_start_old_msg_id or None). Used when the album may
+    continue past the known boundary (missing head / pilot cap /
+    full window): defer the whole album, never split it."""
+    if not msgs or getattr(msgs[-1], "grouped_id", None) is None:
+        return list(msgs), None
+    gid = msgs[-1].grouped_id
+    start = len(msgs) - 1
+    while start > 0 and getattr(msgs[start - 1], "grouped_id", None) == gid:
+        start -= 1
+    return list(msgs[:start]), msgs[start].old_msg_id
+
+
+def album_chunks(msgs, batch_size):
+    """Chunk msgs into batches that never split a grouped_id album.
+
+    A boundary inside an album extends the batch to the album end
+    (bounded by the 500 bulk cap); if extension would exceed that,
+    the album is deferred whole to the next batch. An album larger
+    than batch_size travels alone, whole. A grouped run over
+    ALBUM_MAX_ITEMS is not chunked at all: returns (chunks_before,
+    oversize_head_old_msg_id) so the caller parks at its head.
+    Returns (chunks, oversize_head_or_None)."""
+    msgs = list(msgs)
+    # Oversize pre-scan: first run over the sanity cap stops chunking.
+    i = 0
+    while i < len(msgs):
+        gid = getattr(msgs[i], "grouped_id", None)
+        if gid is None:
+            i += 1
+            continue
+        j = i
+        while j < len(msgs) and getattr(msgs[j], "grouped_id", None) == gid:
+            j += 1
+        if j - i > ALBUM_MAX_ITEMS:
+            chunks, _ = album_chunks(msgs[:i], batch_size)
+            return chunks, msgs[i].old_msg_id
+        i = j
+    chunks, i = [], 0
+    while i < len(msgs):
+        j = min(i + batch_size, len(msgs))
+        if j < len(msgs):
+            gid = getattr(msgs[j - 1], "grouped_id", None)
+            if gid is not None and getattr(msgs[j], "grouped_id", None) == gid:
+                k = j
+                while k < len(msgs) and \
+                        getattr(msgs[k], "grouped_id", None) == gid:
+                    k += 1
+                start = j - 1
+                while start > i and \
+                        getattr(msgs[start - 1], "grouped_id", None) == gid:
+                    start -= 1
+                if k - i <= 500:
+                    j = k              # extend: whole album in batch
+                elif start > i:
+                    j = start          # defer whole album to next batch
+                else:
+                    j = k              # album alone, whole (<= cap)
+        chunks.append(msgs[i:j])
+        i = j
+    return chunks, None
+
+
+def discover_plan(args):
+    """--discover-plan: pure diff, prints plan, writes NOTHING.
+
+    Snapshot JSON: {source_topics, source_messages, ledger_topics,
+    ledger_uploads} (see discovery.py). No env, no network, no
+    ledger construction -- plan-only is the whole point (B2)."""
+    try:
+        with open(args.discover_plan, encoding="utf-8") as fh:
+            snap = json.load(fh)
+    except (OSError, ValueError) as exc:
+        log("config_error", error=f"discover-plan snapshot unreadable: {exc}")
+        return 4
+    if not isinstance(snap, dict):
+        log("config_error",
+            error="discover-plan snapshot must be a JSON object with "
+                  "source_topics/source_messages/ledger_topics/"
+                  "ledger_uploads")
+        return 4
+    from .discovery import plan_discovery
+    plan = plan_discovery(snap.get("source_topics") or [],
+                          snap.get("source_messages") or [],
+                          snap.get("ledger_topics") or [],
+                          snap.get("ledger_uploads") or [])
+    log("discover_plan", counts=plan["counts"], writes=0, sends=0)
+    # Titles/content hashed for public logs (B6 redaction); ids,
+    # counts and reasons stay readable for the operator decision.
+    print(json.dumps(redact_log_value(plan), indent=2, sort_keys=True))
+    print(f"DISCOVER-PLAN: new_topics={plan['counts']['new_topics']} "
+          f"new_media={plan['counts']['new_media']} "
+          f"empty_park={plan['counts']['empty_closed_topics_park']} "
+          f"renamed={plan['counts']['renamed']} "
+          f"excluded={plan['counts']['excluded']}. "
+          "Plan only: no writes, no sends, no session used.")
     return 0
 
 
@@ -163,9 +399,26 @@ def execute(args, env=None, ledger=None, transport=None):
         log("config_error", error="missing required env names",
             missing=missing)
         return 4
+    # Epoch door (fail closed): no EXPECTED_DB_EPOCH, no execute --
+    # checked before the ledger is even constructed/read, so a
+    # manual run can never copy against an unverified DB generation.
+    expected_epoch = str(env.get("EXPECTED_DB_EPOCH") or "").strip()
+    if not expected_epoch:
+        log("config_error",
+            error="--execute requires EXPECTED_DB_EPOCH (fail closed)")
+        return 4
     if ledger is None:
         from .turso_ledger import TursoLedger
         ledger = TursoLedger.from_env(env)
+    # Pre-claim epoch assert: refuse before pending reads/claims.
+    # Engine re-asserts via EngineConfig(expected_epoch=...) in
+    # process_topic, so a mid-run epoch change also stops copying.
+    from gori_fixed.models import FencingError
+    try:
+        ledger.assert_epoch(expected_epoch)
+    except FencingError as exc:
+        log("loop_alarm", kind="epoch_mismatch", error=str(exc))
+        return 3
     # Allowlist mapping comes from the ledger (closed+allowed topics
     # with a dest mapping), never from titles at copy time.
     topic_entries = ([ledger.topic(args.topic)] if args.topic
@@ -181,7 +434,9 @@ def execute(args, env=None, ledger=None, transport=None):
             session_env=args.session_env, environ=env,
             allowed_topics=allowed)
     from gori_fixed.engine import Engine, EngineConfig
-    from gori_fixed.models import FencingError, LeaseLost, LoopAlarm
+    from gori_fixed.guarantees import backoff_delay
+    from gori_fixed.models import (FencingError, HeadOfLineError,
+                                   LeaseLost, LoopAlarm, SourceMessage)
 
     budget_s, lease_s = args.budget_minutes * 60, args.lease_minutes * 60
     deadline = time.time() + budget_s
@@ -224,31 +479,210 @@ def execute(args, env=None, ledger=None, transport=None):
         hb = Heartbeat(ledger, claim, lease_s)
         hb.start()
         flush_confirmed = False
+
+        def park_head(old_msg_id, reason):
+            """Park topic at old_msg_id (missing/oversize head) with
+            jittered backoff. Fencing loss propagates (exit 3); other
+            park failures are logged -- the topic stops either way,
+            nothing past the head is ever processed."""
+            attempts = 1
+            try:
+                row = ledger.upload(topic_root, old_msg_id)
+                if row:
+                    attempts = max(1, int(row.get("attempts") or 0) + 1)
+            except Exception:
+                pass
+            head = SourceMessage(topic_root, old_msg_id, kind="missing")
+            retry_after = time.time() + backoff_delay(
+                attempts, head.idempotency_key, 60.0, 3600.0)
+            try:
+                ledger.park(claim, head, reason=reason,
+                            retry_after=retry_after)
+            except FencingError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - stop topic anyway
+                log("park_failed", topic_root=topic_root,
+                    parked_at=old_msg_id,
+                    error=f"{type(exc).__name__}: {exc}")
+            return retry_after
+
         try:
-            limit = min(remaining, 500) if remaining is not None else 500
-            pending_ids = [r["old_msg_id"] for r in
-                           ledger.pending_uploads(topic_root, limit=limit)]
-            engine = Engine(ledger, transport, EngineConfig(
-                lease_seconds=lease_s, budget_seconds=budget_s))
             processed = 0
-            for i in range(0, len(pending_ids), args.batch_size):
-                if stopping["flag"] or hb.lost or time.time() >= deadline:
+            last_window_head = None
+            while not stopping["flag"] and not hb.lost \
+                    and time.time() < deadline:
+                cap = (min(remaining - processed, 500)
+                       if remaining is not None else 500)
+                if cap <= 0:
                     break
-                chunk = pending_ids[i:i + args.batch_size]
-                msgs = transport.fetch_source_messages(topic_root, chunk)
-                result = engine.process_topic(claim, dest_topic_id, msgs)
-                processed += result.confirmed
-                log("topic_batch", topic_root=topic_root,
-                    confirmed=result.confirmed, adopted=result.adopted,
-                    parked_at=result.parked_at, reason=result.reason,
-                    alarms=result.alarms)
-                if result.alarms:
-                    log("loop_alarm", kind="engine_alarm",
-                        topic_root=topic_root, alarms=result.alarms)
-                    worst = max(worst, 3)
-                if result.parked_at is not None:
+                fetch_limit = min(500, cap + ALBUM_LOOKAHEAD)
+                window_ids = sorted({r["old_msg_id"] for r in
+                                     ledger.pending_uploads(
+                                         topic_root, limit=fetch_limit)})
+                if not window_ids:
+                    break
+                if window_ids[0] == last_window_head:
+                    # Same head after a processed window: pending did
+                    # not advance (ledger/transport inconsistency).
+                    # Stop the topic instead of spinning fetch/process
+                    # until the budget deadline.
+                    log("topic_no_progress", topic_root=topic_root,
+                        head=window_ids[0],
+                        detail="pending head unchanged after processed "
+                               "window; stopping topic")
                     worst = max(worst, 2)
-                    break  # head-of-line: other topics continue
+                    break
+                last_window_head = window_ids[0]
+                process_ids = window_ids[:cap]
+                lookahead_ids = window_ids[cap:]
+                # B2: manifest from pending ids BEFORE fetch, so an
+                # absent/wrong-topic omission cannot erase the hole
+                # from completeness / head-of-line probes.
+                if hasattr(ledger, "register_expected_ids"):
+                    ledger.register_expected_ids(claim, window_ids)
+                else:
+                    log("manifest_expected_unavailable",
+                        topic_root=topic_root,
+                        detail="ledger lacks register_expected_ids; "
+                               "compare+park still enforced")
+                fetched, missing_ids, wrong_ids = [], [], []
+                for i in range(0, len(window_ids), args.batch_size):
+                    part = window_ids[i:i + args.batch_size]
+                    detailed = getattr(
+                        transport, "fetch_source_messages_detailed", None)
+                    if callable(detailed):
+                        got = detailed(topic_root, part)
+                        fetched += got.get("messages") or []
+                        missing_ids += got.get("missing") or []
+                        wrong_ids += got.get("wrong_topic") or []
+                    else:
+                        fetched += transport.fetch_source_messages(
+                            topic_root, part)
+                prefix, missing_head, missing_reason, extra = \
+                    split_strict_prefix(topic_root, process_ids, fetched,
+                                        missing_ids, wrong_ids)
+                if extra:
+                    log("fetch_extra_ids_ignored", topic_root=topic_root,
+                        extra_count=len(extra))
+                # Album boundary deferral: never split grouped_id.
+                deferred_album, defer_reason = None, ""
+                if prefix and prefix[-1].grouped_id is not None:
+                    gid = prefix[-1].grouped_id
+                    if missing_head is not None:
+                        # Album may continue into the missing id.
+                        prefix, deferred_album = trim_trailing_album(prefix)
+                        defer_reason = "album_may_continue_into_missing_head"
+                    elif lookahead_ids:
+                        nxt = next((m for m in fetched
+                                    if m.old_msg_id == lookahead_ids[0]
+                                    and m.topic_root == topic_root), None)
+                        if nxt is None or nxt.grouped_id == gid:
+                            # Straddles pilot/window cap, or the next
+                            # pending id is absent/wrong-topic and may
+                            # be an album member: defer whole album.
+                            prefix, deferred_album = \
+                                trim_trailing_album(prefix)
+                            defer_reason = "album_straddles_cap_or_hole"
+                    elif len(window_ids) >= fetch_limit:
+                        # Full window, next pending unknown: album may
+                        # continue past the window. Defer, re-read.
+                        prefix, deferred_album = trim_trailing_album(prefix)
+                        defer_reason = "album_may_continue_past_window"
+                # Fill manifest fingerprints for the prefix, then judge
+                # guard/completeness excess against FULL-topic counts.
+                if prefix:
+                    try:
+                        ledger.register_manifest(claim, prefix)
+                    except HeadOfLineError as exc:
+                        park_head(prefix[0].old_msg_id,
+                                  f"manifest_conflict: {exc}")
+                        log("missing_head", topic_root=topic_root,
+                            missing_head=prefix[0].old_msg_id,
+                            reason="manifest_conflict")
+                        worst = max(worst, 2)
+                        break
+                counts = (ledger.expected_fingerprint_counts(topic_root)
+                          if hasattr(ledger,
+                                     "expected_fingerprint_counts")
+                          else None)
+                engine = Engine(ledger, transport, EngineConfig(
+                    lease_seconds=lease_s, budget_seconds=budget_s,
+                    expected_epoch=expected_epoch,
+                    expected_fingerprint_counts=counts))
+                chunks, oversize_head = album_chunks(prefix,
+                                                     args.batch_size)
+                window_processed, stop_topic = 0, False
+                for chunk in chunks:
+                    if stopping["flag"] or hb.lost \
+                            or time.time() >= deadline:
+                        stop_topic = True
+                        break
+                    result = engine.process_topic(claim, dest_topic_id,
+                                                  chunk)
+                    if result.parked_at is None:
+                        window_processed += len(chunk)
+                    else:
+                        window_processed += (result.confirmed
+                                             + result.adopted
+                                             + result.placeholders)
+                    log("topic_batch", topic_root=topic_root,
+                        confirmed=result.confirmed,
+                        adopted=result.adopted,
+                        parked_at=result.parked_at, reason=result.reason,
+                        alarms=result.alarms, warnings=result.warnings,
+                        pending_count=len(result.pending))
+                    if result.alarms:
+                        log("loop_alarm", kind="engine_alarm",
+                            topic_root=topic_root, alarms=result.alarms)
+                        worst = max(worst, 3)
+                        stop_topic = True
+                        break
+                    if result.parked_at is not None:
+                        worst = max(worst, 2)
+                        stop_topic = True
+                        break  # head-of-line: other topics continue
+                processed += window_processed
+                if stop_topic:
+                    break
+                if oversize_head is not None:
+                    reason = (f"album_too_large: grouped run over "
+                              f"{ALBUM_MAX_ITEMS} items at "
+                              f"old_msg_id={oversize_head}; park, "
+                              "never split")
+                    park_head(oversize_head, reason)
+                    log("missing_head", topic_root=topic_root,
+                        missing_head=oversize_head,
+                        reason="album_too_large")
+                    worst = max(worst, 2)
+                    break
+                if missing_head is not None:
+                    reason = (f"missing_head: old_msg_id={missing_head} "
+                              f"{missing_reason} at source; parked, "
+                              "cursor held, nothing past it processed")
+                    retry_after = park_head(missing_head, reason)
+                    log("missing_head", topic_root=topic_root,
+                        missing_head=missing_head, reason=missing_reason,
+                        deferred_album_start=deferred_album,
+                        retry_after=retry_after)
+                    worst = max(worst, 2)
+                    break
+                if deferred_album is not None:
+                    log("album_deferred", topic_root=topic_root,
+                        album_start=deferred_album, reason=defer_reason,
+                        processed=processed)
+                    if defer_reason == "album_may_continue_past_window" \
+                            and window_processed > 0:
+                        continue  # re-read: album head is now first
+                    break  # pilot/cap boundary: stop topic this run
+                if len(window_ids) < fetch_limit:
+                    break  # no more pending known for this topic
+                if window_processed == 0:
+                    log("topic_no_progress", topic_root=topic_root,
+                        detail="full window processed nothing; stopping "
+                               "topic to avoid a spin loop")
+                    worst = max(worst, 2)
+                    break
+                # else: more pending beyond window; loop re-reads.
             flush_confirmed = not hb.lost
             if remaining is not None:
                 remaining -= processed
@@ -275,6 +709,8 @@ def main(argv=None):
     if err:
         log("config_error", error=err)
         return 4
+    if getattr(args, "discover_plan", ""):
+        return discover_plan(args)
     if not args.execute:
         return dry_run(args)
     return execute(args)

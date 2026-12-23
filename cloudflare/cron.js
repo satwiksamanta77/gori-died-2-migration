@@ -10,7 +10,8 @@
 //   scheduled()      cron tick -> one dispatch_lock wave, all shards
 //   GET  /health     unauthenticated, {ok:true} only
 //   POST /trigger-now admin secret header -> same wave path as cron
-//                    (force means "now", never "skip the lock/checks")
+//                    (force = bypass cron interval only, never the
+//                    lock, epoch, or active-run checks)
 //   everything else  -> 404
 //
 // See README.md in this folder for binding/secret NAMES, deploy order
@@ -66,14 +67,51 @@ export function constantTimeEqual(a, b) {
 
 // The one dispatch lock. last_dispatch + holder + shard set are
 // written INSIDE the CAS, before any GitHub dispatch, never after an
-// unlocked read. Zero rows back = another door holds it; do nothing.
-export function dispatchLockSql() {
+// unlocked read. Zero rows back = another door holds it (or the
+// interval has not elapsed); do nothing.
+//
+// minIntervalSec is enforced INSIDE the CAS WHERE clause, against
+// the last_dispatch the previous wave wrote in its own CAS. The cron
+// tick passes MIN_DISPATCH_INTERVAL_SEC; manual admin doors (panel
+// /dispatch, cron /trigger-now) pass 0, bypassing the interval only
+// -- never the lock, epoch, or active-run checks. (This replaces a
+// read-then-dispatch interval check two ticks could both pass, then
+// dispatch back to back once the first released the lock.)
+export function dispatchLockSql(minIntervalSec = 0) {
+  const interval = Number.isFinite(minIntervalSec)
+    && minIntervalSec > 0 ? Math.floor(minIntervalSec) : 0;
+  // Interval 0 = manual door: no last_dispatch restriction at all
+  // (a future last_dispatch from a DB clock step must not block the
+  // admin door). The lock expiry CAS above still applies.
+  const intervalClause = interval > 0
+    ? "AND (last_dispatch IS NULL "
+      + "OR last_dispatch <= unixepoch() - " + interval + ") "
+    : "";
   return "UPDATE dispatch_lock SET holder = ?, "
     + "fencing_token = fencing_token + 1, "
     + "expires_at = unixepoch() + " + LOCK_TTL_SECONDS + ", "
     + "last_dispatch = unixepoch(), last_shards = ? "
     + "WHERE id = 1 AND expires_at <= unixepoch() "
+    + intervalClause
     + "RETURNING fencing_token";
+}
+
+// Fenced record/release + state read, as exported pure SQL builders
+// so tests execute the Workers' actual statements against the
+// migrated schema instead of a copied string.
+export function recordDispatchResultsSql() {
+  return "UPDATE dispatch_lock SET last_results = ? "
+    + "WHERE id = 1 AND holder = ? AND fencing_token = ?";
+}
+
+export function releaseDispatchLockSql() {
+  return "UPDATE dispatch_lock SET expires_at = unixepoch() "
+    + "WHERE id = 1 AND holder = ? AND fencing_token = ?";
+}
+
+export function readDispatchStateSql() {
+  return "SELECT holder, fencing_token, expires_at, last_dispatch, "
+    + "last_shards, last_results FROM dispatch_lock WHERE id = 1";
 }
 
 // Cursor for status reads only ever moves forward: a client echoing
@@ -194,33 +232,28 @@ async function assertEpoch(env) {
 
 // --- dispatch lock -----------------------------------------------------
 
-async function acquireDispatchLock(env, holder, shards) {
-  const rows = await tursoExecute(env, dispatchLockSql(),
-    [holder, shards.join(",")]);
-  if (!rows.length) return null; // another door is dispatching
+async function acquireDispatchLock(env, holder, shards,
+    minIntervalSec = 0) {
+  const rows = await tursoExecute(env,
+    dispatchLockSql(minIntervalSec), [holder, shards.join(",")]);
+  if (!rows.length) return null; // held, or interval not elapsed
   return { holder, fencingToken: rows[0][0] };
 }
 
 async function recordDispatchResults(env, lock, results) {
-  await tursoExecute(env,
-    "UPDATE dispatch_lock SET last_results = ? "
-    + "WHERE id = 1 AND holder = ? AND fencing_token = ?",
+  await tursoExecute(env, recordDispatchResultsSql(),
     [JSON.stringify(results), lock.holder, lock.fencingToken]);
 }
 
 async function releaseDispatchLock(env, lock) {
   // Fenced release: only the current holder can free the lock early.
   // last_dispatch stays, so interval suppression still applies.
-  await tursoExecute(env,
-    "UPDATE dispatch_lock SET expires_at = unixepoch() "
-    + "WHERE id = 1 AND holder = ? AND fencing_token = ?",
+  await tursoExecute(env, releaseDispatchLockSql(),
     [lock.holder, lock.fencingToken]);
 }
 
 async function readDispatchState(env) {
-  const rows = await tursoExecute(env,
-    "SELECT holder, fencing_token, expires_at, last_dispatch, "
-    + "last_shards, last_results FROM dispatch_lock WHERE id = 1");
+  const rows = await tursoExecute(env, readDispatchStateSql());
   if (!rows.length) return null;
   const [holder, fencingToken, expiresAt, lastDispatch, lastShards,
     lastResults] = rows[0];
@@ -310,14 +343,29 @@ async function dispatchShard(env, shard, opts) {
 }
 
 // --- the one wave path every door uses ---------------------------------
-// opts: { holder, shards, dryRun, pilot, topic }
+// opts: { holder, shards, dryRun, pilot, topic, minIntervalSec? }
+// minIntervalSec defaults to 0 (manual doors bypass interval only);
+// the cron tick passes its configured interval, enforced in the CAS.
 // Returns a plain result object; throws DispatchError on config/epoch/
 // upstream failures (fail closed, nothing dispatched).
 async function dispatchWave(env, opts) {
   await assertEpoch(env);
-  const lock = await acquireDispatchLock(env, opts.holder, opts.shards);
+  const minIntervalSec = opts.minIntervalSec || 0;
+  const lock = await acquireDispatchLock(
+    env, opts.holder, opts.shards, minIntervalSec);
   if (!lock) {
-    return { dispatched: false, reason: "lock_held", results: [] };
+    // Classify for the caller only (never a gate): a fresh
+    // last_dispatch means the CAS interval refused this wave.
+    let reason = "lock_held";
+    if (minIntervalSec > 0) {
+      const state = await readDispatchState(env).catch(() => null);
+      if (state && state.lastDispatch
+          && Math.floor(Date.now() / 1000) - state.lastDispatch
+            < minIntervalSec) {
+        reason = "interval_not_elapsed";
+      }
+    }
+    return { dispatched: false, reason, results: [] };
   }
   try {
     const active = await countActiveRuns(env);
@@ -439,22 +487,24 @@ async function runCronTick(env) {
     return { dispatched: false, reason: "cron_disabled" };
   }
   const minInterval = Number(env.MIN_DISPATCH_INTERVAL_SEC || 900);
-  await assertEpoch(env);
-  const state = await readDispatchState(env);
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (state && state.lastDispatch
-      && nowSec - state.lastDispatch < minInterval) {
-    // Timer suppression reads last_dispatch, which is only ever
-    // written inside the lock CAS, so a failed/locked-out tick can
-    // never push the next wave out by itself.
-    return { dispatched: false, reason: "interval_not_elapsed" };
+  if (!Number.isFinite(minInterval) || minInterval < 0) {
+    // A garbage interval must not silently become "no interval".
+    throw new DispatchError("interval_not_configured", 503,
+      "MIN_DISPATCH_INTERVAL_SEC invalid; refusing to dispatch");
   }
+  // No read-then-dispatch interval check here: the interval is
+  // enforced inside the dispatch_lock CAS (dispatchLockSql), against
+  // the last_dispatch written by the previous wave's CAS, so two
+  // ticks can never both pass and dispatch back to back. A refused
+  // tick writes nothing, so it cannot push the next wave out.
+  // dispatchWave also asserts the epoch before taking the lock.
   return dispatchWave(env, {
     holder: "cron",
     shards: [0, 1, 2, 3, 4],
     dryRun: env.CRON_DRY_RUN !== "false",
     pilot: 0,
     topic: null,
+    minIntervalSec: minInterval,
   });
 }
 
@@ -468,7 +518,8 @@ async function handleCronFetch(request, env) {
     requireAdmin(request, env);
     const body = await request.json().catch(() => ({}));
     const opts = parseDispatchBody(body ?? {});
-    // Same lock, same active-run check, same epoch assert as cron.
+    // Manual door: same lock, active-run check and epoch assert as
+    // cron; bypasses the cron interval only (minIntervalSec 0).
     const result = await dispatchWave(env,
       { holder: "trigger-now", ...opts });
     return jsonResponse({ ok: true, ...result },

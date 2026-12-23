@@ -21,7 +21,15 @@ from .models import DestMessage, LoopAlarm, SourceMessage, superseded_key
 class DestGuard:
     def __init__(self, expected_counts, dest_snapshot, known_new_ids,
                  alarm_excess=10, expected_name_keys=None,
-                 expected_author_id=None):
+                 expected_author_id=None, alarm_expected_counts=None):
+        # Slice guarding (B2): expected_counts is the slice being
+        # processed (adoption / note_sent semantics), while
+        # alarm_expected_counts is the FULL-topic expected multiset
+        # (manifest+uploads) used only for snapshot excess alarms.
+        # Without it, a 100-message slice judged against a dest topic
+        # holding thousands of settled copies false-alarms on every
+        # legit repeat. Defaults to expected_counts (full-list mode,
+        # unchanged behaviour).
         # Marker presence is not authenticity (F7): when the adapter
         # fills author_id and an expected migration author is set, a
         # copy posted by anyone else is never adoptable.
@@ -38,6 +46,19 @@ class DestGuard:
             if isinstance(n, bool) or not isinstance(n, int) or n < 0:
                 raise ValueError(f"expected count for {fp!r} must be >= 0 int")
         self.expected = Counter(expected_counts)
+        if alarm_expected_counts is None:
+            self.alarm_expected = self.expected
+        else:
+            for fp, n in dict(alarm_expected_counts).items():
+                if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                    raise ValueError(
+                        f"alarm expected count for {fp!r} must be >= 0 int")
+            # The slice is part of the topic: alarm expectation can
+            # never be below the slice expectation for a fingerprint.
+            self.alarm_expected = Counter(alarm_expected_counts)
+            for fp, n in self.expected.items():
+                if self.alarm_expected.get(fp, 0) < n:
+                    self.alarm_expected[fp] = n
         self.known_new_ids = set(known_new_ids)
         # Snapshot may repeat a row (paginated list_dest overlap): the same
         # new_msg_id is ONE dest message. Counting it twice fabricates a
@@ -62,6 +83,8 @@ class DestGuard:
         # once per wave -- precomputing them here tripled peak memory
         # (one set per name key) for no total-time saving (measured).
         self.dest_counts = Counter()
+        self.claimed_counts = Counter()   # ledger-claimed dest copies
+        self.unclaimed_counts = Counter()
         self.unclaimed = defaultdict(list)
         self.by_marker = {}
         self.by_marker_placeholder = {}
@@ -73,6 +96,10 @@ class DestGuard:
                 "placeholder:")
             if is_real:
                 self.dest_counts[d.fingerprint] += 1
+                if d.new_msg_id in self.known_new_ids:
+                    self.claimed_counts[d.fingerprint] += 1
+                else:
+                    self.unclaimed_counts[d.fingerprint] += 1
                 self._snapshot.append(d)
             if d.marker_key_prefix:
                 # Count ALL copies incl. claimed: >1 REAL copy of one
@@ -102,6 +129,20 @@ class DestGuard:
         self.alarm_excess = alarm_excess
         self.sends_this_run = Counter()
 
+    def _excess(self, fp):
+        """Unclaimed copies beyond what the full topic still owes.
+
+        excess = unclaimed - max(0, alarm_expected - claimed).
+        Ledger-claimed copies are accounted history, never excess --
+        this is what stops a slice (or legacy rows with unknown
+        fingerprints, absent from alarm_expected) false-alarming on
+        settled repeats, while a loop's unclaimed copies still count
+        in full. In full-list mode this equals dest - expected
+        whenever claimed <= expected."""
+        owed = max(0, self.alarm_expected.get(fp, 0)
+                   - self.claimed_counts.get(fp, 0))
+        return self.unclaimed_counts.get(fp, 0) - owed
+
     def check_snapshot_alarms(self):
         alarms = list(self._snapshot_conflicts)
         for (prefix, kind), count in self.marker_counts.items():
@@ -111,10 +152,12 @@ class DestGuard:
                     "same old_msg_id posted more than once; park + alarm, "
                     "never re-post")
         for fp, count in self.dest_counts.items():
-            excess = count - self.expected.get(fp, 0)
+            excess = self._excess(fp)
             if excess > self.alarm_excess:
                 alarms.append(f"loop-alarm fingerprint={fp[:12]} dest={count} "
-                              f"expected={self.expected.get(fp, 0)} excess={excess}")
+                              f"expected={self.alarm_expected.get(fp, 0)} "
+                              f"claimed={self.claimed_counts.get(fp, 0)} "
+                              f"excess={excess}")
         # Superseded versions: name-key excess with a fingerprint that no
         # expected source file has (vivid encode beside captioned source).
         if self.expected_name_keys:
@@ -129,8 +172,16 @@ class DestGuard:
                 # occupying the slot -- vivid-in-dest OR vivid-in-source
                 # (reverse shape) OR caption/size drift. Uploading beside
                 # it duplicates; park for a repair decision.
-                unknown = [d for d in ds if d.fingerprint not in self.expected]
-                if exp and (len(ds) > exp or unknown):
+                # Only UNCLAIMED copies can be a superseded surprise:
+                # claimed same-name history (legit repeats, earlier
+                # lectures) is ledger-accounted. An unclaimed vivid
+                # copy beside/besides the slice still alarms.
+                unclaimed_ds = [d for d in ds
+                                if d.new_msg_id not in self.known_new_ids]
+                unknown = [d for d in unclaimed_ds
+                           if d.fingerprint not in self.expected
+                           and d.fingerprint not in self.alarm_expected]
+                if exp and (len(unclaimed_ds) > exp or unknown):
                     fps = {d.fingerprint for d in ds}
                     alarms.append(
                         f"superseded-alarm name={key!r} dest={len(ds)} "
@@ -141,10 +192,12 @@ class DestGuard:
     def check_snapshot_warnings(self):
         out = []
         for fp, count in self.dest_counts.items():
-            excess = count - self.expected.get(fp, 0)
+            excess = self._excess(fp)
             if 0 < excess <= self.alarm_excess:
                 out.append(f"duplicate-excess fingerprint={fp[:12]} dest={count} "
-                           f"expected={self.expected.get(fp, 0)} excess={excess}")
+                           f"expected={self.alarm_expected.get(fp, 0)} "
+                           f"claimed={self.claimed_counts.get(fp, 0)} "
+                           f"excess={excess}")
         return out
 
     def _identity_ok(self, msg, dest) -> bool:
@@ -230,6 +283,12 @@ class DestGuard:
             else:
                 pool[:] = [d for d in pool
                            if d.new_msg_id != dest.new_msg_id]
+        if dest.new_msg_id not in self.known_new_ids and dest.fingerprint \
+                and not dest.fingerprint.startswith("placeholder:"):
+            # Adoption moves the copy unclaimed -> claimed so later
+            # _excess checks in this run stay exact.
+            self.unclaimed_counts[dest.fingerprint] -= 1
+            self.claimed_counts[dest.fingerprint] += 1
         self.known_new_ids.add(dest.new_msg_id)
         prefix = dest.marker_key_prefix
         if prefix:
@@ -250,7 +309,10 @@ class DestGuard:
             raise LoopAlarm(f"same content sent {self.sends_this_run[msg.fingerprint]}x "
                             f"in one run (expected {self.expected[msg.fingerprint]}): "
                             f"{msg.file_name or msg.caption[:40]!r}; loop-breaker")
-        if self.dest_counts[msg.fingerprint] - self.expected[msg.fingerprint] > self.alarm_excess:
+        # Slice-scoped: claimed history must not trip this; only
+        # unclaimed excess over the full-topic expectation counts.
+        self.unclaimed_counts[msg.fingerprint] += 1
+        if self._excess(msg.fingerprint) > self.alarm_excess:
             raise LoopAlarm(f"dest excess for {msg.file_name!r}: "
                             f"dest={self.dest_counts[msg.fingerprint]} "
-                            f"expected={self.expected[msg.fingerprint]}")
+                            f"expected={self.alarm_expected[msg.fingerprint]}")

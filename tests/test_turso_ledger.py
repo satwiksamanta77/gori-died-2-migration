@@ -354,6 +354,46 @@ class TursoLedgerTest(unittest.TestCase):
         tok2 = self.ledger.acquire_dispatch("panel", 600, now=1003.0)
         self.assertEqual(tok2, tok + 1)
 
+    def test_dispatch_lock_worker_columns_present(self):
+        # B1: panel.js/cron.js use last_dispatch/last_shards/
+        # last_results; the migrated schema must carry them.
+        cols = [r[1] for r in self.fake.db.execute(
+            "PRAGMA table_info(dispatch_lock)")]
+        self.assertEqual(cols, ["id", "holder", "fencing_token",
+                                "expires_at", "last_dispatch",
+                                "last_shards", "last_results"])
+
+    def test_migration_adds_worker_columns_to_existing_lock(self):
+        # B1 existing-table path: a dispatch_lock created by the
+        # pre-fix migration (4 columns, live fencing state) gains
+        # the 3 Worker columns via PRAGMA-checked ALTER, row kept,
+        # and a second apply adds nothing.
+        fake = FakePipeline()
+        client = TursoClient("https://fake.invalid", token="<redacted>",
+                             http_post=fake, sleep=lambda s: None)
+        fake.db.execute("INSERT INTO topics VALUES "
+                        "(1,'T',2,NULL,NULL,1,0,0,0,9)")
+        fake.db.execute(
+            "CREATE TABLE dispatch_lock ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT, "
+            "fencing_token INTEGER NOT NULL DEFAULT 0, "
+            "expires_at REAL NOT NULL DEFAULT 0)")
+        fake.db.execute(
+            "INSERT INTO dispatch_lock VALUES (1, 'old', 7, 0)")
+        report = apply_migration(client, now=1000.0)
+        for col in ("last_dispatch", "last_shards", "last_results"):
+            self.assertIn(f"dispatch_lock.{col}",
+                          report["added_columns"])
+        row = fake.db.execute(
+            "SELECT holder, fencing_token, last_dispatch, "
+            "last_shards, last_results FROM dispatch_lock "
+            "WHERE id=1").fetchone()
+        self.assertEqual(row, ("old", 7, None, None, None))
+        again = apply_migration(client, now=1000.0)
+        self.assertEqual(
+            [c for c in again["added_columns"]
+             if c.startswith("dispatch_lock.")], [])
+
     def test_epoch_mismatch_refuses(self):
         self.ledger.assert_epoch("epoch-1")  # stamped by migration
         with self.assertRaises(FencingError):

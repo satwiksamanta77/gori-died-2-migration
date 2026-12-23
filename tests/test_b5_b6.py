@@ -1,0 +1,182 @@
+"""B5+B6 prestart tests (2026-12-23): no send/delete test doors,
+log redaction, no log artifact, dry-run gets no secret values.
+
+Local only -- no network, no secrets, no deploy.
+Run: cd deploy && PYTHONPATH=src python3 -m unittest tests.test_b5_b6
+"""
+import io
+import json
+import os
+import re
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+DEPLOY = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(DEPLOY / "src"))
+sys.path.insert(0, str(DEPLOY))
+from gori_deploy import cli  # noqa: E402
+import connectivity_test  # noqa: E402
+
+
+def read(rel):
+    return (DEPLOY / rel).read_text(encoding="utf-8")
+
+
+class TestB5DoorsRetired(unittest.TestCase):
+    def test_files_gone(self):
+        for rel in ("residue_cleanup.py", "session_test.py",
+                    ".github/workflows/residue-cleanup.yml",
+                    ".github/workflows/session-test.yml",
+                    "tests/test_residue_cleanup.py",
+                    "tests/test_session_test.py"):
+            self.assertFalse((DEPLOY / rel).exists(), rel)
+
+    def test_only_migrate_and_connectivity_workflows(self):
+        names = sorted(p.name for p in
+                       (DEPLOY / ".github/workflows").glob("*.yml"))
+        self.assertEqual(names, ["connectivity-test.yml", "migrate.yml"])
+
+    def test_no_imports_of_retired_modules(self):
+        for path in DEPLOY.rglob("*.py"):
+            if "__pycache__" in path.parts or path.name == "test_b5_b6.py":
+                continue
+            src = path.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                src, r"(?m)^\s*(from|import)\s+(session_test|residue_cleanup)\b",
+                str(path))
+
+    def test_connectivity_is_read_only(self):
+        src = read("connectivity_test.py")
+        for door in ("send_message", "send_file", "delete_messages",
+                     "upload_file", "forward_messages"):
+            self.assertNotIn(door, src)
+        # Inlined read-only helpers present and usable.
+        for name in ("build_client", "scrub", "emit", "_newest_id"):
+            self.assertTrue(callable(getattr(connectivity_test, name)), name)
+        self.assertEqual(
+            connectivity_test.scrub("x SECRETVALUE y",
+                                    {"K": "SECRETVALUE"}),
+            "x <redacted> y")
+
+    def test_connectivity_dry_run_plan(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = connectivity_test.main(["--mode", "account"])
+        self.assertEqual(code, 0)
+        plan = json.loads(buf.getvalue())
+        self.assertEqual((plan["sends"], plan["writes"]), (0, 0))
+
+    def test_no_send_delete_workflow_except_disabled_migrate(self):
+        for name in ("connectivity-test.yml",):
+            y = read(f".github/workflows/{name}")
+            self.assertNotIn("send", y.lower().replace("no send", ""))
+        migrate = read(".github/workflows/migrate.yml")
+        self.assertIn("disabled_manually", migrate)
+        self.assertNotRegex(migrate, r"(?m)^\s*schedule:")
+
+
+class TestB6LogRedaction(unittest.TestCase):
+    def capture(self, event, **fields):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.log(event, **fields)
+        return buf.getvalue()
+
+    def test_sensitive_keys_redacted(self):
+        out = self.capture("x", bot_token="abc", session="def",
+                           api_hash="ghi", turso_db_token="jkl",
+                           fencing_token=7, session_env="TELEGRAM_SESSION")
+        for leaked in ('"abc"', '"def"', '"ghi"', '"jkl"'):
+            self.assertNotIn(leaked, out)
+        self.assertIn("TELEGRAM_SESSION", out)  # env NAME is fine
+
+    def test_secret_patterns_in_free_text(self):
+        fake_bot = "123456789:" + "A" * 35
+        fake_jwt = "eyJ" + "a" * 10 + "." + "b" * 10 + "." + "c" * 10
+        out = self.capture(
+            "alarm", error=f"failed {fake_bot} {fake_jwt} "
+                           f"Bearer {'z' * 30} hash={'ab' * 32} "
+                           f"b64={'Q' * 48} token=hunter2value")
+        for leaked in (fake_bot, fake_jwt, "z" * 30, "ab" * 32,
+                       "Q" * 48, "hunter2value"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("<redacted>", out)
+
+    def test_live_env_secret_value_scrubbed(self):
+        os.environ["GORI_TEST_BOT_TOKEN"] = "live-secret-value-123"
+        try:
+            out = self.capture("alarm",
+                               error="boom live-secret-value-123 end")
+        finally:
+            del os.environ["GORI_TEST_BOT_TOKEN"]
+        self.assertNotIn("live-secret-value-123", out)
+
+    def test_caption_filename_title_hashed(self):
+        out = self.capture("batch", caption="Lecture 5 secret topic",
+                           file_name="lecture-5.mp4",
+                           title="SSC Pratham 2026",
+                           error="placeholder for lecture-5.mp4 failed")
+        for leaked in ("Lecture 5", "lecture-5", "SSC Pratham"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("sha256:", out)
+
+    def test_long_text_truncated_and_nested(self):
+        out = self.capture("x", alarms=["word " * 150],
+                           nested={"caption": "hi", "count": 3})
+        self.assertNotIn("word " * 100, out)
+        self.assertIn("truncated", out)
+        self.assertIn('"count": 3', out)
+
+    def test_normal_fields_survive(self):
+        out = self.capture("topic_batch", topic_root=61731,
+                           confirmed=10, reason="ok")
+        data = json.loads(out)
+        self.assertEqual(data["topic_root"], 61731)
+        self.assertEqual(data["confirmed"], 10)
+        self.assertEqual(data["reason"], "ok")
+
+
+class TestB6Workflow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.migrate = read(".github/workflows/migrate.yml")
+        cls.conn = read(".github/workflows/connectivity-test.yml")
+
+    def test_no_artifact_upload_anywhere(self):
+        for y in (self.migrate, self.conn):
+            self.assertNotIn("upload-artifact", y)
+            self.assertNotIn("retention-days", y)
+            self.assertNotIn("tee ", y)
+
+    def test_every_migrate_secret_conditional_on_execute(self):
+        known = ("TELEGRAM_SESSION", "TELEGRAM_API", "BOT_TOKEN",
+                 "OLD_CHAT_ID", "NEW_CHAT_ID", "TURSO_")
+        lines = [ln for ln in self.migrate.splitlines()
+                 if "secrets." in ln and any(k in ln for k in known)]
+        self.assertEqual(len(lines), 40)  # 8 secrets x 5 shards
+        for ln in lines:
+            self.assertIn("dry_run == false", ln, ln)
+            self.assertIn("|| ''", ln, ln)
+
+    def test_validate_step_has_no_secrets(self):
+        # Secrets appear only in engine-step env, after validation.
+        for block in re.split(r"(?m)^  shard-[0-4]:$", self.migrate)[1:]:
+            validate = block.split("Run migration engine")[0]
+            self.assertNotIn("secrets.", validate)
+
+    def test_add_mask_present(self):
+        self.assertEqual(self.migrate.count('echo "::add-mask::'), 5)
+        self.assertEqual(self.conn.count('echo "::add-mask::'), 3)
+
+    def test_shared_token_risk_documented(self):
+        readme = read("README-DEPLOY.md")
+        for needle in ("Shared-token risk", "BOT_TOKEN",
+                       "TURSO_DB_TOKEN", "scoped", "dry-run",
+                       "NO log artifact"):
+            self.assertIn(needle, readme)
+
+
+if __name__ == "__main__":
+    unittest.main()

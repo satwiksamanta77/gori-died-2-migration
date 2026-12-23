@@ -49,6 +49,12 @@ jobs:
           SHARD_LABEL: ${{ matrix.shard }}
         run: |
           [[ "$SHARD_LABEL" =~ ^(0|1|2|3|4|shared)$ ]] || exit 1
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
           python connectivity_test.py --execute --mode account --shard "$SHARD_LABEL"
   bot:
     name: bot get_me only
@@ -68,7 +74,14 @@ jobs:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           GORI_CONNECTIVITY_CONFIRM: ${{ inputs.confirm }}
-        run: python connectivity_test.py --execute --mode bot
+        run: |
+          for _n in BOT_TOKEN TELEGRAM_API_ID TELEGRAM_API_HASH; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python connectivity_test.py --execute --mode bot
   turso:
     name: turso SELECT counts only
     needs: bot
@@ -85,4 +98,11 @@ jobs:
           TURSO_URL: ${{ secrets.TURSO_URL }}
           TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
           GORI_CONNECTIVITY_CONFIRM: ${{ inputs.confirm }}
-        run: python connectivity_test.py --execute --mode turso
+        run: |
+          for _n in TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python connectivity_test.py --execute --mode turso

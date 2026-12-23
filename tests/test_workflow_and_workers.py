@@ -4,12 +4,17 @@ requirements, README. Local only -- no network, no secrets, no deploy.
 Run: cd deploy && PYTHONPATH=src python3 -m unittest discover \
          -s tests -p 'test_workflow_and_workers.py' -v
 """
+import json
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 DEPLOY = Path(__file__).resolve().parent.parent
 WORKFLOW = DEPLOY / ".github" / "workflows" / "migrate.yml"
@@ -143,17 +148,52 @@ class TestWorkflow(unittest.TestCase):
         # Actions pinned to full SHAs resolved via GitHub API 2026-12-23.
         self.assertNotIn("MUST-PIN-BEFORE-PUSH", self.yaml)
         uses = re.findall(r"uses: (actions/[\w-]+)@(\S+)", self.yaml)
-        self.assertEqual(len(uses), 15)
+        self.assertEqual(len(uses), 10)  # checkout+setup-python x5; no artifact (B6)
         for _action, ref in uses:
             self.assertRegex(ref, r"^[0-9a-f]{40}$")
         self.assertIn('python-version: "3.12"', self.yaml)
         self.assertIn("pip install", self.yaml)
         self.assertIn("-r requirements.txt", self.yaml)
-        self.assertIn("retention-days: 7", self.yaml)
+        self.assertNotIn("upload-artifact", self.yaml)  # B6: no log artifact
+        self.assertNotIn("retention-days", self.yaml)
 
     def test_freeze_header_present(self):
         self.assertIn("disabled_manually", self.yaml)
         self.assertIn("USER enables it manually", self.yaml)
+
+    def test_epoch_var_each_job_payload_cannot_override(self):
+        # B3: epoch comes ONLY from the repository variable, in every
+        # shard job's env; a repository_dispatch payload epoch is
+        # never read, so it cannot override the configured epoch.
+        self.assertEqual(
+            self.yaml.count("EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}"),
+            5)
+        for n, block in self.jobs.items():
+            with self.subTest(shard=n):
+                self.assertIn(
+                    "EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}",
+                    block)
+        self.assertNotIn("client_payload.epoch", self.yaml)
+        self.assertNotIn("client_payload.EXPECTED_DB_EPOCH", self.yaml)
+        self.assertNotIn("inputs.epoch", self.yaml)
+        self.assertNotIn("secrets.EXPECTED_DB_EPOCH", self.yaml)
+
+    def test_epoch_validated_nonempty_when_execute(self):
+        # Shell validation in every job: dry_run=false + empty epoch
+        # variable fails before checkout/engine (fail closed).
+        self.assertEqual(self.yaml.count(
+            'if [ "$dry_run" = "false" ] && '
+            '[ -z "${EXPECTED_DB_EPOCH:-}" ]'), 5)
+
+    def test_manual_dispatch_break_glass_documented(self):
+        header = self.yaml.split("name: migrate")[0]
+        self.assertIn("break-glass", header)
+        self.assertIn("workflow_dispatch", header)
+        # Still epoch + fencing; bypasses lock/interval only.
+        self.assertIn("EXPECTED_DB_EPOCH", header)
+        self.assertIn("fencing", header)
+        self.assertIn("lock", header)
+        self.assertIn("interval", header)
 
 
 class TestRequirements(unittest.TestCase):
@@ -242,6 +282,143 @@ class TestWorkers(unittest.TestCase):
                     Path(tmp).unlink(missing_ok=True)
 
 
+    def test_interval_inside_lock_cas_not_read_then_dispatch(self):
+        # B3: the cron min-interval used to be a read-then-dispatch
+        # check (two ticks could both pass, then dispatch back to
+        # back after release). It must live in the CAS WHERE clause.
+        for name, src in self.both.items():
+            with self.subTest(file=name):
+                self.assertIn("last_dispatch IS NULL", src)
+                self.assertIn("last_dispatch <= unixepoch() -", src)
+        self.assertNotIn("nowSec - state.lastDispatch", self.cron)
+        self.assertIn("minIntervalSec: minInterval", self.cron)
+
+
+def worker_sql_via_node():
+    """Import panel.js + cron.js in node and return their actual
+    exported dispatch SQL builders' output (not a Python copy)."""
+    node = shutil.which("node")
+    if not node:
+        raise unittest.SkipTest("node not available")
+    script = (
+        'import * as panel from %s;\n'
+        'import * as cron from %s;\n'
+        'const pick = (m) => ({\n'
+        '  lock900: m.dispatchLockSql(900),\n'
+        '  lock0: m.dispatchLockSql(0),\n'
+        '  record: m.recordDispatchResultsSql(),\n'
+        '  release: m.releaseDispatchLockSql(),\n'
+        '  read: m.readDispatchStateSql(),\n'
+        '});\n'
+        'console.log(JSON.stringify({panel: pick(panel),'
+        ' cron: pick(cron)}));\n'
+    ) % (json.dumps(PANEL.as_uri()), json.dumps(CRON.as_uri()))
+    with tempfile.NamedTemporaryFile(
+            "w", suffix=".mjs", delete=False) as fh:
+        fh.write(script)
+        tmp = fh.name
+    try:
+        proc = subprocess.run([node, tmp], capture_output=True,
+                              text=True, timeout=30)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise AssertionError(f"node import failed: {proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+class TestWorkerSqlAgainstMigratedSchema(unittest.TestCase):
+    """B1+B3: execute the Workers' real dispatch SQL against the
+    migrated dispatch_lock schema and simulate a dispatchWave lock
+    CAS + interval sequence."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sql = worker_sql_via_node()
+
+    def migrated_db(self):
+        # Schema exactly as turso/migration.sql creates it.
+        migration = read(DEPLOY / "turso" / "migration.sql")
+        m = re.search(r"CREATE TABLE IF NOT EXISTS dispatch_lock \(.*?\);",
+                      migration, re.S)
+        self.assertIsNotNone(m, "dispatch_lock CREATE in migration.sql")
+        db = sqlite3.connect(":memory:")
+        db.execute(m.group(0))
+        db.execute("INSERT OR IGNORE INTO dispatch_lock(id) VALUES (1)")
+        return db
+
+    def test_migration_and_new_tables_schema_agree(self):
+        from gori_deploy.turso_ledger import NEW_TABLES
+        db = self.migrated_db()
+        cols = [r[1] for r in db.execute("PRAGMA table_info(dispatch_lock)")]
+        self.assertEqual(cols, ["id", "holder", "fencing_token",
+                                "expires_at", "last_dispatch",
+                                "last_shards", "last_results"])
+        stmt = next(s for s in NEW_TABLES if "dispatch_lock" in s)
+        db2 = sqlite3.connect(":memory:")
+        db2.execute(stmt)
+        cols2 = [r[1] for r in
+                 db2.execute("PRAGMA table_info(dispatch_lock)")]
+        self.assertEqual(cols2, cols)
+
+    def test_panel_and_cron_sql_identical(self):
+        self.assertEqual(self.sql["panel"], self.sql["cron"])
+
+    def test_dispatch_wave_cas_interval_sequence(self):
+        for name in ("panel", "cron"):
+            with self.subTest(file=name):
+                sql = self.sql[name]
+                db = self.migrated_db()
+                # First wave (last_dispatch NULL): CAS wins, token 1.
+                row = db.execute(sql["lock900"],
+                                 ("cron", "0,1,2,3,4")).fetchone()
+                self.assertEqual(row, (1,))
+                # While held: second CAS loses.
+                self.assertIsNone(db.execute(
+                    sql["lock900"], ("panel", "0")).fetchone())
+                # Record results is fenced by holder+token.
+                self.assertEqual(db.execute(
+                    sql["record"], ('[{"shard":0,"ok":true}]',
+                                    "cron", 99)).rowcount, 0)
+                self.assertEqual(db.execute(
+                    sql["record"], ('[{"shard":0,"ok":true}]',
+                                    "cron", 1)).rowcount, 1)
+                state = db.execute(sql["read"]).fetchone()
+                self.assertEqual(state[0], "cron")
+                self.assertEqual(state[1], 1)
+                self.assertIsNotNone(state[3])  # last_dispatch
+                self.assertEqual(state[4], "0,1,2,3,4")
+                self.assertEqual(json.loads(state[5]),
+                                 [{"shard": 0, "ok": True}])
+                last_dispatch = state[3]
+                # Fenced release: wrong holder cannot, holder can.
+                self.assertEqual(db.execute(
+                    sql["release"], ("panel", 1)).rowcount, 0)
+                self.assertEqual(db.execute(
+                    sql["release"], ("cron", 1)).rowcount, 1)
+                # Interval recheck INSIDE the CAS: released but
+                # last_dispatch is fresh, so a 900s-interval wave
+                # loses even though the lock itself is free. This
+                # is the read-then-dispatch race B3 closes.
+                self.assertIsNone(db.execute(
+                    sql["lock900"], ("cron", "0,1,2,3,4")).fetchone())
+                self.assertEqual(
+                    db.execute(sql["read"]).fetchone()[3], last_dispatch)
+                # Manual door (interval 0) bypasses interval only,
+                # still takes the lock CAS and bumps fencing.
+                self.assertEqual(db.execute(
+                    sql["lock0"], ("panel", "0")).fetchone(), (2,))
+                self.assertEqual(db.execute(
+                    sql["release"], ("panel", 2)).rowcount, 1)
+                # Interval elapsed: cron CAS wins again.
+                db.execute("UPDATE dispatch_lock SET "
+                           "last_dispatch = unixepoch() - 901, "
+                           "expires_at = 0 WHERE id = 1")
+                self.assertEqual(db.execute(
+                    sql["lock900"],
+                    ("cron", "0,1,2,3,4")).fetchone(), (3,))
+
+
 class TestReadme(unittest.TestCase):
     def test_readme_covers_freeze_and_gaps(self):
         text = read(README)
@@ -252,6 +429,12 @@ class TestReadme(unittest.TestCase):
         self.assertIn("EXPECTED_DB_EPOCH", text)
         self.assertIn("Rollback", text)
         self.assertIn("dispatch-only", text)
+
+    def test_deploy_readme_break_glass_and_epoch(self):
+        text = read(DEPLOY / "README-DEPLOY.md")
+        self.assertIn("break-glass", text.lower())
+        self.assertIn("EXPECTED_DB_EPOCH", text)
+        self.assertIn("vars.EXPECTED_DB_EPOCH", text)
 
 
 if __name__ == "__main__":

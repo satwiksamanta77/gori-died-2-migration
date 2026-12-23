@@ -7,13 +7,61 @@ Dry-run default; real needs --execute + GORI_CONNECTIVITY_CONFIRM=
 CONNECTIVITY-ONLY. Secrets by env name only, scrubbed from output.
 """
 from __future__ import annotations
-import argparse, asyncio, json, os, sys, time, urllib.request, urllib.error
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from session_test import build_client, scrub, emit, _newest_id  # noqa: E402
+import argparse, asyncio, json, os, re, sys, time, urllib.request, urllib.error
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 from gori_deploy.telethon_adapter import force_dc_port_80  # noqa: E402
 
 CONFIRM = "CONNECTIVITY-ONLY"
+
+# Read-only helpers inlined 2026-12-23 (B5): the former session-test
+# send/delete door was retired; nothing here can send or delete.
+_SECRET_PATTERNS = (
+    re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b"),          # bot token
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),  # JWT
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),                    # long hex
+    re.compile(r"\b[A-Za-z0-9+/_-]{40,}={0,2}\b"),          # long base64-ish
+)
+
+def scrub(text, env):
+    text = str(text)
+    for value in (env or {}).values():
+        if value and len(str(value)) >= 6:
+            text = text.replace(str(value), "<redacted>")
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub("<redacted>", text)
+    return text
+
+def emit(env, **fields):
+    print(scrub(json.dumps(fields, default=str), env), flush=True)
+
+async def _newest_id(client, entity):
+    async for msg in client.iter_messages(entity, limit=1):
+        return msg.id
+    return None
+
+def build_client(env, mode):
+    """Real Telethon client from env NAMES only (lazy import)."""
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    api_id = int(env["TELEGRAM_API_ID"])
+    if mode == "bot":
+        _sess = StringSession()
+        _sess.set_dc(5, "91.108.56.130", 80)  # empty bot session defaults DC2; port80/DC2 fails (gori-watch lesson, DC5 verified)
+        client = TelegramClient(_sess, api_id, env["TELEGRAM_API_HASH"],
+                                flood_sleep_threshold=0, request_retries=0,
+                                connection_retries=1, retry_delay=1)
+        orig_connect = client.connect
+        async def _connect():
+            await orig_connect()
+            if not await client.is_user_authorized():
+                await client.sign_in(bot_token=env["BOT_TOKEN"])
+        client.connect = _connect
+        return client
+    return TelegramClient(StringSession(env["TELEGRAM_SESSION"]), api_id,
+                          env["TELEGRAM_API_HASH"],
+                          flood_sleep_threshold=0, request_retries=0,
+                          connection_retries=1, retry_delay=1)
 
 async def run_account(client, *, shard, source_id, dest_id, env):
     r = {"shard": shard, "pass": False, "sends": 0, "writes": 0}

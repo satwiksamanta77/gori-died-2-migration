@@ -88,8 +88,20 @@ CREATE TABLE IF NOT EXISTS dispatch_lock (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   holder TEXT,
   fencing_token INTEGER NOT NULL DEFAULT 0,
-  expires_at REAL NOT NULL DEFAULT 0
+  expires_at REAL NOT NULL DEFAULT 0,
+  -- Worker dispatch state (panel.js/cron.js write these inside the
+  -- lock CAS): last_dispatch unixepoch seconds (NULL = never),
+  -- last_shards csv, last_results JSON.
+  last_dispatch INTEGER,
+  last_shards TEXT,
+  last_results TEXT
 );
+-- Existing dispatch_lock created before the last_* columns: the
+-- CREATE above is a no-op for it. The runner adds them PRAGMA-checked
+-- (apply_migration); by hand, run only the missing ones:
+-- ALTER TABLE dispatch_lock ADD COLUMN last_dispatch INTEGER;
+-- ALTER TABLE dispatch_lock ADD COLUMN last_shards TEXT;
+-- ALTER TABLE dispatch_lock ADD COLUMN last_results TEXT;
 INSERT OR IGNORE INTO dispatch_lock(id) VALUES (1);
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,

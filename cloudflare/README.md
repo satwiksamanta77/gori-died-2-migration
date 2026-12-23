@@ -35,9 +35,9 @@ holds it.
 
 | Route | Auth | Behaviour |
 |---|---|---|
-| `scheduled()` | cron trigger | refuses unless `CRON_ENABLED="true"`; dry-run unless `CRON_DRY_RUN="false"`; min-interval suppression from `last_dispatch`; all 5 shards, one lock wave |
+| `scheduled()` | cron trigger | refuses unless `CRON_ENABLED="true"`; dry-run unless `CRON_DRY_RUN="false"`; min-interval enforced inside the dispatch_lock CAS against `last_dispatch` (no read-then-dispatch); all 5 shards, one lock wave |
 | `GET /health` | none | `{ok:true}` only |
-| `POST /trigger-now` | `x-admin-secret` | same lock + epoch + active-run checks as cron; "force" means now, never skip checks |
+| `POST /trigger-now` | `x-admin-secret` | same lock + epoch + active-run checks as cron; "force" bypasses the cron interval only |
 | anything else | — | `404` / `405` |
 
 Both files share an identical duplicated core block (single-file
@@ -59,7 +59,7 @@ values never go in this repo/folder.
 | `ADMIN_PROXY_SECRET` | secret | yes | yes | existing binding name; presented by ssc-api proxy / operator, constant-time compared |
 | `CRON_ENABLED` | var | — | yes | leave unset/`false` while frozen; `"true"` only at unfreeze |
 | `CRON_DRY_RUN` | var | — | optional | unset = dry-run waves; `"false"` only for real execute waves |
-| `MIN_DISPATCH_INTERVAL_SEC` | var | — | optional | default 900 |
+| `MIN_DISPATCH_INTERVAL_SEC` | var | — | optional | default 900; cron tick only, enforced in the lock CAS; invalid value = refuse |
 
 Bindings to **remove** from the live Workers at deploy time (split-brain
 and extra doors, patch doc §10/§13 T5, §9 P13/P14): the D1 `DB`

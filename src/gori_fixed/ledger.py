@@ -92,7 +92,10 @@ CREATE TABLE IF NOT EXISTS dispatch_lock (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   holder TEXT,
   fencing_token INTEGER NOT NULL DEFAULT 0,
-  expires_at REAL NOT NULL DEFAULT 0
+  expires_at REAL NOT NULL DEFAULT 0,
+  last_dispatch INTEGER,
+  last_shards TEXT,
+  last_results TEXT
 );
 INSERT OR IGNORE INTO dispatch_lock(id) VALUES (1);
 CREATE TABLE IF NOT EXISTS source_manifest (
@@ -149,7 +152,12 @@ class Ledger:
                 ("topics", "park_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("uploads", "park_reason", "TEXT NOT NULL DEFAULT ''"),
                 ("uploads", "retry_after", "REAL"),
-                ("uploads", "media_kind", "TEXT NOT NULL DEFAULT ''")):
+                ("uploads", "media_kind", "TEXT NOT NULL DEFAULT ''"),
+                # Worker dispatch state (panel.js/cron.js); a
+                # pre-existing dispatch_lock gains these in place.
+                ("dispatch_lock", "last_dispatch", "INTEGER"),
+                ("dispatch_lock", "last_shards", "TEXT"),
+                ("dispatch_lock", "last_results", "TEXT")):
             cols = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             if col not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -478,13 +486,23 @@ class Ledger:
             existing = {r[0]: r[1] for r in self.db.execute(
                 "SELECT old_msg_id, fingerprint FROM source_manifest "
                 "WHERE topic_root=?", (claim.topic_root,))}
-            new_rows = []
+            new_rows, fill_rows = [], []
             for m in messages:
                 fp = existing.get(m.old_msg_id)
                 if fp is None:
                     new_rows.append((m.topic_root, m.old_msg_id,
                                      m.fingerprint, m.kind,
                                      getattr(m, "media_kind", "")))
+                    existing[m.old_msg_id] = m.fingerprint
+                elif fp == "":
+                    # Expected-id row registered before fetch (B2 seam:
+                    # register_expected_ids). Fingerprint was unknown,
+                    # not conflicting: fill it in now that the real
+                    # message is in hand. A placeholder fingerprint
+                    # here would poison every later real registration.
+                    fill_rows.append((m.fingerprint, m.kind,
+                                      getattr(m, "media_kind", ""),
+                                      m.topic_root, m.old_msg_id))
                     existing[m.old_msg_id] = m.fingerprint
                 elif fp != m.fingerprint:
                     raise HeadOfLineError(
@@ -496,6 +514,12 @@ class Ledger:
                     "(topic_root,old_msg_id,fingerprint,kind,media_kind) "
                     "VALUES (?,?,?,?,?)",
                     new_rows[i:i + MANIFEST_CHUNK])
+            for i in range(0, len(fill_rows), MANIFEST_CHUNK):
+                self.db.executemany(
+                    "UPDATE source_manifest SET fingerprint=?, kind=?, "
+                    "media_kind=? WHERE topic_root=? AND old_msg_id=? "
+                    "AND fingerprint=''",
+                    fill_rows[i:i + MANIFEST_CHUNK])
             if new_rows and min(r[1] for r in new_rows) <= t["cursor"]:
                 # New manifest ids under the cursor (e.g. cursor advanced
                 # by a pre-manifest bulk): cursor must again be the
@@ -536,6 +560,164 @@ class Ledger:
             return prefix
         except Exception:
             self.db.execute("ROLLBACK"); raise
+
+    def register_expected_ids(self, claim, old_msg_ids, now=None):
+        """B2 seam: register pending ids in the manifest BEFORE fetch.
+
+        The manifest must be built from the ledger's pending ids, not
+        from whatever the fetch happened to return: a fetch that omits
+        an absent/wrong-topic id otherwise erases the hole and the
+        cursor jumps it (middle-skip). Rows land with fingerprint=''
+        (unknown, fillable by register_manifest once fetched); the
+        head-of-line probes treat them as unsettled immediately, so
+        completeness and bulk_apply see the hole even if the message
+        never arrives. Fenced, idempotent, schema-free."""
+        now = time.time() if now is None else _finite("now", now)
+        ids = sorted({_pos_int("old_msg_id", i) for i in old_msg_ids})
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            t = self._assert_fencing(claim, now)
+            before = self.db.execute(
+                "SELECT COUNT(*) FROM source_manifest WHERE topic_root=?",
+                (claim.topic_root,)).fetchone()[0]
+            for i in range(0, len(ids), MANIFEST_CHUNK):
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO source_manifest"
+                    "(topic_root,old_msg_id,fingerprint,kind,media_kind) "
+                    "VALUES (?,?,'','media','')",
+                    [(claim.topic_root, x) for x in ids[i:i + MANIFEST_CHUNK]])
+            after = self.db.execute(
+                "SELECT COUNT(*) FROM source_manifest WHERE topic_root=?",
+                (claim.topic_root,)).fetchone()[0]
+            if ids and ids[0] <= t["cursor"]:
+                self._clamp_cursor_to_prefix(claim.topic_root)
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+        return after - before
+
+    def expected_fingerprint_counts(self, topic_root):
+        """Full-topic expected fingerprint multiset for slice guarding.
+
+        One count per old_msg_id across manifest + uploads (manifest
+        fingerprint wins, uploads fingerprint is the legacy fallback);
+        unknown ('') fingerprints are excluded -- the guard subtracts
+        ledger-claimed dest copies, so legacy rows with no fingerprint
+        do not become false excess. This is what lets a 100-message
+        slice be judged against the whole topic instead of alarming
+        on every legit repeat already in dest."""
+        _pos_int("topic_root", topic_root)
+        rows = self.db.execute(
+            """SELECT fp, COUNT(*) FROM (
+                 SELECT m.old_msg_id AS oid,
+                        COALESCE(NULLIF(m.fingerprint, ''),
+                                 u.fingerprint, '') AS fp
+                 FROM source_manifest m
+                 LEFT JOIN uploads u ON u.topic_root=m.topic_root
+                   AND u.old_msg_id=m.old_msg_id
+                 WHERE m.topic_root=?
+                 UNION ALL
+                 SELECT u.old_msg_id, COALESCE(u.fingerprint, '')
+                 FROM uploads u WHERE u.topic_root=? AND NOT EXISTS (
+                   SELECT 1 FROM source_manifest m
+                   WHERE m.topic_root=u.topic_root
+                     AND m.old_msg_id=u.old_msg_id)
+               ) WHERE fp != '' GROUP BY fp""",
+            (topic_root, topic_root)).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    # -- discovery apply primitives (gated caller: discovery.apply_plan)
+    def insert_pending_ids(self, topic_root, items, now=None):
+        """INSERT OR IGNORE pending rows for discovered ids. Idempotent:
+        an id with any existing row (settled or not) inserts nothing.
+        Returns rows actually inserted. Never touches settled rows."""
+        _pos_int("topic_root", topic_root)
+        now = time.time() if now is None else _finite("now", now)
+        rows = []
+        for it in items:
+            old = _pos_int("old_msg_id",
+                           it["old_msg_id"] if isinstance(it, dict) else it)
+            kind = it.get("media_kind", "") if isinstance(it, dict) else ""
+            if not isinstance(kind, str):
+                kind = ""
+            rows.append((topic_root, old,
+                         SourceMessage(topic_root, old).idempotency_key,
+                         kind[:32], now))
+        inserted = 0
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for i in range(0, len(rows), MANIFEST_CHUNK):
+                cur = self.db.executemany(
+                    "INSERT OR IGNORE INTO uploads(topic_root,old_msg_id,"
+                    "idempotency_key,fingerprint,status,media_kind,"
+                    "updated_at) VALUES (?,?,?,'','pending',?,?)",
+                    rows[i:i + MANIFEST_CHUNK])
+                inserted += cur.rowcount
+            if inserted:
+                # New work un-parks an empty-topic park.
+                self.db.execute(
+                    "UPDATE topics SET park_reason='', retry_after=NULL "
+                    "WHERE topic_root=? AND park_old_msg_id IS NULL",
+                    (topic_root,))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK"); raise
+        return inserted
+
+    def upsert_discovered_topic(self, topic_root, title, closed=True,
+                                held=True, top_msg=None):
+        """Insert a discovered topic HELD (allowed=0) or refresh title/
+        top_msg of a known one. Never flips closed/allowed on an
+        existing topic: allowlist changes are operator decisions.
+        Returns True only when a new topic row was inserted."""
+        _pos_int("topic_root", topic_root)
+        if not isinstance(title, str):
+            raise ValueError("title must be str")
+        if top_msg is not None:
+            _pos_int("top_msg", top_msg)
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO topics(topic_root,title,closed,"
+            "allowed,top_msg) VALUES (?,?,?,0,?)",
+            (topic_root, title, int(bool(closed)), top_msg))
+        if cur.rowcount == 1:
+            return True
+        self.db.execute(
+            "UPDATE topics SET title=CASE WHEN ? != '' THEN ? "
+            "ELSE title END, top_msg=CASE WHEN ? IS NULL "
+            "THEN top_msg ELSE MAX(COALESCE(top_msg,0), ?) END "
+            "WHERE topic_root=?",
+            (title, title, top_msg, top_msg, topic_root))
+        return False
+
+    def park_empty_topic(self, topic_root, reason="", now=None):
+        """Park an empty closed topic so the scheduler stops spinning:
+        park_reason + 1d retry_after, no park_old_msg_id (nothing is
+        head-of-line; discovery inserting media clears it)."""
+        _pos_int("topic_root", topic_root)
+        now = time.time() if now is None else _finite("now", now)
+        cur = self.db.execute(
+            "UPDATE topics SET park_reason=?, park_old_msg_id=NULL, "
+            "retry_after=? WHERE topic_root=?",
+            (str(reason or "empty_closed_topic")[:500], now + 86400.0,
+             topic_root))
+        return cur.rowcount == 1
+
+    def rename_topic(self, topic_root, new_title):
+        _pos_int("topic_root", topic_root)
+        if not isinstance(new_title, str) or not new_title:
+            raise ValueError("new_title must be a non-empty str")
+        cur = self.db.execute(
+            "UPDATE topics SET title=? WHERE topic_root=?",
+            (new_title, topic_root))
+        return cur.rowcount == 1
+
+    def update_topic_top_msg(self, topic_root, top_msg):
+        _pos_int("topic_root", topic_root)
+        _pos_int("top_msg", top_msg)
+        cur = self.db.execute(
+            "UPDATE topics SET top_msg=MAX(COALESCE(top_msg,0), ?) "
+            "WHERE topic_root=?", (top_msg, topic_root))
+        return cur.rowcount == 1
 
     def manifest_ids(self, topic_root) -> list:
         return [r[0] for r in self.db.execute(

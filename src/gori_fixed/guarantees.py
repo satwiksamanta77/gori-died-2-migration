@@ -189,7 +189,9 @@ class CompletenessReport:
 
 
 def verify_completeness(topic_root, source_messages, ledger_rows,
-                        dest_messages, dest_topic_id=None) -> CompletenessReport:
+                        dest_messages, dest_topic_id=None,
+                        expected_counts=None,
+                        claimed_new_ids=None) -> CompletenessReport:
     """The done gate. A topic is done ONLY when:
         source_count == matched + pending   (accounting identity), AND
         pending == 0, missing == 0, duplicate excess == 0,
@@ -242,12 +244,33 @@ def verify_completeness(topic_root, source_messages, ledger_rows,
         rep.matched += 1
         if row.get("placeholder") or d.fingerprint.startswith("placeholder:"):
             rep.placeholders += 1
+    # Slice scoping (B2): when the caller processed a slice of a
+    # larger topic it passes the full-topic expected_counts and the
+    # ledger-claimed dest ids; duplicate excess then counts only
+    # UNCLAIMED copies beyond what the topic still owes, so settled
+    # legit repeats outside the slice are not false excess. Pending
+    # beyond the slice is reported via pending/manifest_pending by
+    # the caller as not-done, never as duplicate excess/alarm.
     expected = Counter(m.fingerprint for m in src)
-    dest_counts = Counter(d.fingerprint for d in dest_by_id.values()
-                          if d.fingerprint
-                          and not d.fingerprint.startswith("placeholder:"))
-    for fp, count in dest_counts.items():
-        excess = count - expected.get(fp, 0)
+    if expected_counts is not None:
+        alarm_expected = Counter(expected_counts)
+        for fp, n in expected.items():
+            if alarm_expected.get(fp, 0) < n:
+                alarm_expected[fp] = n
+    else:
+        alarm_expected = expected
+    claimed = set(claimed_new_ids or ())
+    claimed_counts, unclaimed_counts = Counter(), Counter()
+    for d in dest_by_id.values():
+        if not d.fingerprint or d.fingerprint.startswith("placeholder:"):
+            continue
+        if d.new_msg_id in claimed:
+            claimed_counts[d.fingerprint] += 1
+        else:
+            unclaimed_counts[d.fingerprint] += 1
+    for fp, count in unclaimed_counts.items():
+        owed = max(0, alarm_expected.get(fp, 0) - claimed_counts.get(fp, 0))
+        excess = count - owed
         if excess > 0:
             rep.duplicate_excess[fp] = excess
     identity = (rep.source_count ==

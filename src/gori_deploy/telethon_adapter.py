@@ -757,28 +757,49 @@ class TelethonTransport:
         self._raw_cache[(topic_root, old_msg_id)] = msg
         return message_to_source(topic_root, msg)
 
-    def fetch_source_messages(self, topic_root, old_msg_ids):
-        """Batch fetch, input order preserved, absent ids omitted (the
-        caller compares id sets and parks on any hole)."""
+    def fetch_source_messages_detailed(self, topic_root, old_msg_ids):
+        """Batch fetch with the B2 seam contract made explicit.
+
+        Returns {"messages": [...], "missing": [...],
+        "wrong_topic": [...]}. ``messages`` preserves input order and
+        contains ONLY ids that exist AND belong to ``topic_root``.
+        Every requested id lands in exactly one bucket: a deleted /
+        absent id is ``missing``; an id that exists but belongs to
+        another topic is ``wrong_topic`` (IDOR refusal, never copied
+        under this topic). The caller MUST compare against the
+        requested ids and park at the first missing/wrong-topic id,
+        processing only the strict prefix before it -- omitting a
+        hole and continuing is the middle-skip this contract exists
+        to prevent."""
         self._check_source_allowed(topic_root)
         ids = list(old_msg_ids)
+        result = {"messages": [], "missing": [], "wrong_topic": []}
         if not ids:
-            return []
+            return result
         by_id = {}
         for msg in self._get_messages(self.source_chat_id, ids):
             if msg is not None:
                 by_id[_as_int(_get(msg, "id"))] = msg
-        out = []
         for old_msg_id in ids:
             msg = by_id.get(old_msg_id)
             if msg is None:
+                result["missing"].append(old_msg_id)
                 continue
             top = _topic_id_of(msg)
             if top is not None and top != topic_root and old_msg_id != topic_root:
+                result["wrong_topic"].append(old_msg_id)
                 continue
             self._raw_cache[(topic_root, old_msg_id)] = msg
-            out.append(message_to_source(topic_root, msg))
-        return out
+            result["messages"].append(message_to_source(topic_root, msg))
+        return result
+
+    def fetch_source_messages(self, topic_root, old_msg_ids):
+        """Batch fetch, input order preserved, absent/wrong-topic ids
+        omitted. WARNING: omission is not permission to skip -- the
+        caller compares fetched vs requested and parks at the first
+        hole (see fetch_source_messages_detailed, preferred)."""
+        return self.fetch_source_messages_detailed(
+            topic_root, old_msg_ids)["messages"]
 
     def source_topic_closed(self, topic_root) -> bool:
         """Allowlist hook: True only when the topic is mapped AND (the

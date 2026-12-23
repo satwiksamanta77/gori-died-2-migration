@@ -29,20 +29,13 @@ GitHub Actions migrate workflow (5 shard jobs, one session each)
   Dry-run is the default; `--execute` needs an explicit confirm env.
 - `.github/workflows/migrate.yml` — dispatch-only, dry-run default,
   each shard job sees **only its own** `TELEGRAM_SESSION_<n>` secret.
-- `.github/workflows/session-test.yml` — manual-only session proof:
-  sequential (max-parallel 1), each account sends 1 marked text +
-  1 small file to the destination Backup topic, verifies, deletes,
-  verifies gone **as the sender only** (that check proved nothing for
-  shard 0 — its pair stayed visible to everyone else; a separate
-  cross-account verify job is required). Bot job is get_me only.
-  Requires confirm input `SEND-TEST`.
-- `session_test.py` — the per-account test (dry-run by default).
-- `.github/workflows/residue-cleanup.yml` + `residue_cleanup.py` —
-  one-off manual cleanup of the shard-0 session-test residue
-  (dest Backup topic 4119, messages 122624+122625): shared account
-  deletes (revoke), shard 2 verifies gone cross-account, sequential,
-  each job only its own session. Requires confirm input
-  `DELETE-RESIDUE`. Scope is hardcoded; delete after use.
+- `.github/workflows/connectivity-test.yml` + `connectivity_test.py`
+  — manual-only, READ-ONLY connectivity proof (get_me, source/dest
+  entities + newest ids, bot get_me, Turso SELECT counts). No send,
+  no delete, no writes. Requires confirm input `CONNECTIVITY-ONLY`.
+  The former session-test send/delete door and the one-off
+  residue-cleanup delete door were retired 2026-12-23 (B5) so no
+  send/delete workflow remains except `migrate` (disabled).
 - `cloudflare/` — panel/cron Worker sources (deployed separately,
   schedules stay paused until unfreeze).
 - `turso/` — migration SQL, **not applied** by pushing this repo.
@@ -65,25 +58,28 @@ sessions never run in parallel.
 Per-shard session: `TELEGRAM_SESSION_0` … `TELEGRAM_SESSION_4`
 (each job gets exactly one). Shared: `TELEGRAM_API_ID`,
 `TELEGRAM_API_HASH`, `OLD_CHAT_ID`, `NEW_CHAT_ID`, `BOT_TOKEN`.
-Migration execute additionally needs `TURSO_URL`, `TURSO_DB_TOKEN`
-(not needed for the session test). Retired: shared
-`TELEGRAM_SESSION` (session-test only, to prove/disprove it),
-`MIGRATE_KEY`, `WORKER_URL`.
+Migration execute additionally needs `TURSO_URL`, `TURSO_DB_TOKEN`.
+Retired: shared `TELEGRAM_SESSION` (connectivity-test only, to
+prove/disprove it), `MIGRATE_KEY`, `WORKER_URL`.
 
-Existing sessions are used if the session test proves them valid and
-exclusive — fresh sessions are only needed for accounts that fail.
+Existing sessions are used if the read-only connectivity test proves
+them valid — fresh sessions are only needed for accounts that fail
+or are not exclusive. Dry-run migrate runs receive no secret values
+at all (secret env mappings are conditional on `dry_run=false`),
+no log artifact is uploaded, and `cli.log()` redacts secrets,
+captions and filenames (public repo, B6).
 
 ## Run
 
 ```bash
 # Dry-run plan (no env, no network, nothing sent)
 PYTHONPATH=src python3 -m gori_deploy.cli --shard 0 --pilot 10
-python3 session_test.py --shard 0
+python3 connectivity_test.py --mode account --shard 0  # dry-run plan
 
 # Tests
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-Real runs are gated: session test → panel/cron deploy while frozen →
+Real runs are gated: connectivity test → panel/cron deploy while frozen →
 Turso migration → one-shard pilot (Pratham pilot 10) → append →
 owner manually enables the workflow → one shard → cron → all shards.

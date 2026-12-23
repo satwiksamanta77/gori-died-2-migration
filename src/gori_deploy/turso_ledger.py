@@ -979,13 +979,18 @@ class TursoLedger:
                         f"WHERE topic_root=? AND old_msg_id IN ({marks})",
                         (claim.topic_root, *chunk)).rows:
                     existing[r["old_msg_id"]] = r["fingerprint"]
-            new_rows = []
+            new_rows, fill_rows = [], []
             for m in messages:
                 fp = existing.get(m.old_msg_id)
                 if fp is None:
                     new_rows.append((m.topic_root, m.old_msg_id,
                                      m.fingerprint, m.kind,
                                      getattr(m, "media_kind", "")))
+                    existing[m.old_msg_id] = m.fingerprint
+                elif fp == "":
+                    # Expected-id row from register_expected_ids (B2):
+                    # fingerprint unknown, not conflicting; fill it.
+                    fill_rows.append(m)
                     existing[m.old_msg_id] = m.fingerprint
                 elif fp != m.fingerprint:
                     raise HeadOfLineError(
@@ -999,10 +1004,161 @@ class TursoLedger:
                     "old_msg_id, fingerprint, kind, media_kind) "
                     f"VALUES {values}",
                     tuple(v for row in chunk for v in row))
+            for m in fill_rows:
+                s.execute(
+                    "UPDATE source_manifest SET fingerprint=?, kind=?, "
+                    "media_kind=? WHERE topic_root=? AND old_msg_id=? "
+                    "AND fingerprint=''",
+                    (m.fingerprint, m.kind,
+                     getattr(m, "media_kind", ""),
+                     m.topic_root, m.old_msg_id), idempotent=True)
             if new_rows and min(r[1] for r in new_rows) <= t["cursor"]:
                 self._clamp_cursor_to_prefix(s, claim.topic_root)
             return len(new_rows)
         return self.client.run_transaction(unit)
+
+    def register_expected_ids(self, claim, old_msg_ids, now=None):
+        """B2 seam: manifest from pending ids BEFORE fetch, so an
+        absent/wrong-topic fetch omission cannot erase the hole.
+        fingerprint='' = unknown, filled by register_manifest when
+        the real message arrives. Fenced, idempotent, schema-free.
+        Mirrors gori_fixed.ledger.Ledger.register_expected_ids."""
+        now = time.time() if now is None else _finite("now", now)
+        ids = sorted({_pos_int("old_msg_id", i) for i in old_msg_ids})
+
+        def unit(s):
+            t = self._assert_fencing(s, claim, now)
+            inserted = 0
+            for i in range(0, len(ids), MANIFEST_ROWS_PER_STATEMENT):
+                chunk = ids[i:i + MANIFEST_ROWS_PER_STATEMENT]
+                values = ", ".join(["(?, ?, '', 'media', '')"] * len(chunk))
+                r = s.execute(
+                    "INSERT OR IGNORE INTO source_manifest (topic_root, "
+                    f"old_msg_id, fingerprint, kind, media_kind) "
+                    f"VALUES {values}",
+                    tuple(v for x in chunk
+                          for v in (claim.topic_root, x)))
+                inserted += r.rows_written
+            if ids and ids[0] <= t["cursor"]:
+                self._clamp_cursor_to_prefix(s, claim.topic_root)
+            return inserted
+        return self.client.run_transaction(unit)
+
+    def expected_fingerprint_counts(self, topic_root):
+        """Full-topic expected fingerprint multiset (slice guarding).
+        One count per old_msg_id across manifest + uploads; unknown
+        ('') fingerprints excluded. Mirrors the sqlite reference."""
+        _pos_int("topic_root", topic_root)
+        rows = self.client.execute(
+            """SELECT fp, COUNT(*) AS n FROM (
+                 SELECT m.old_msg_id AS oid,
+                        COALESCE(NULLIF(m.fingerprint, ''),
+                                 u.fingerprint, '') AS fp
+                 FROM source_manifest m
+                 LEFT JOIN uploads u ON u.topic_root=m.topic_root
+                   AND u.old_msg_id=m.old_msg_id
+                 WHERE m.topic_root=?
+                 UNION ALL
+                 SELECT u.old_msg_id, COALESCE(u.fingerprint, '')
+                 FROM uploads u WHERE u.topic_root=? AND NOT EXISTS (
+                   SELECT 1 FROM source_manifest m
+                   WHERE m.topic_root=u.topic_root
+                     AND m.old_msg_id=u.old_msg_id)
+               ) WHERE fp != '' GROUP BY fp""",
+            (topic_root, topic_root)).rows
+        return {r["fp"]: r["n"] for r in rows}
+
+    # -- discovery apply primitives (gated caller: discovery.apply_plan)
+    def insert_pending_ids(self, topic_root, items, now=None):
+        """INSERT OR IGNORE pending rows for discovered ids; an id
+        with any existing row inserts nothing. Returns inserted count.
+        Post-migration uploads columns only; scratch-proof before any
+        prod apply (discovery apply is gated + library-only)."""
+        _pos_int("topic_root", topic_root)
+        now = time.time() if now is None else _finite("now", now)
+        rows = []
+        for it in items:
+            old = _pos_int("old_msg_id",
+                           it["old_msg_id"] if isinstance(it, dict) else it)
+            kind = it.get("media_kind", "") if isinstance(it, dict) else ""
+            rows.append((topic_root, old,
+                         SourceMessage(topic_root, old).idempotency_key,
+                         kind[:32] if isinstance(kind, str) else "", now))
+
+        def unit(s):
+            inserted = 0
+            for i in range(0, len(rows), 100):
+                chunk = rows[i:i + 100]
+                values = ", ".join(
+                    ["(?, ?, ?, '', 'pending', ?, ?)"] * len(chunk))
+                r = s.execute(
+                    "INSERT OR IGNORE INTO uploads (topic_root, "
+                    "old_msg_id, idempotency_key, fingerprint, status, "
+                    f"media_kind, updated_at) VALUES {values}",
+                    tuple(v for row in chunk for v in row))
+                inserted += r.rows_written
+            if inserted:
+                s.execute(
+                    "UPDATE topics SET park_reason='', retry_after=NULL "
+                    "WHERE old_root=? AND park_old_msg_id IS NULL",
+                    (topic_root,), idempotent=True)
+            return inserted
+        return self.client.run_transaction(unit)
+
+    def upsert_discovered_topic(self, topic_root, title, closed=True,
+                                held=True, top_msg=None):
+        """Insert discovered topic HELD (skip=1) or refresh title/
+        top_msg of a known one. Never flips closed/skip on an
+        existing topic. True only when a new row was inserted."""
+        _pos_int("topic_root", topic_root)
+        if not isinstance(title, str):
+            raise ValueError("title must be str")
+        if top_msg is not None:
+            _pos_int("top_msg", top_msg)
+
+        def unit(s):
+            r = s.execute(
+                "INSERT OR IGNORE INTO topics (old_root, title, closed, "
+                "skip, top_msg) VALUES (?, ?, ?, 1, ?)",
+                (topic_root, title, int(bool(closed)), top_msg))
+            if r.rows_written == 1:
+                return True
+            s.execute(
+                "UPDATE topics SET title=CASE WHEN ? != '' THEN ? "
+                "ELSE title END, top_msg=CASE WHEN ? IS NULL "
+                "THEN top_msg ELSE MAX(COALESCE(top_msg,0), ?) END "
+                "WHERE old_root=?",
+                (title, title, top_msg, top_msg, topic_root),
+                idempotent=True)
+            return False
+        return self.client.run_transaction(unit)
+
+    def park_empty_topic(self, topic_root, reason="", now=None):
+        _pos_int("topic_root", topic_root)
+        now = time.time() if now is None else _finite("now", now)
+        r = self.client.execute(
+            "UPDATE topics SET park_reason=?, park_old_msg_id=NULL, "
+            "retry_after=? WHERE old_root=?",
+            (str(reason or "empty_closed_topic")[:500], now + 86400.0,
+             topic_root), idempotent=True)
+        return r.rows_written == 1
+
+    def rename_topic(self, topic_root, new_title):
+        _pos_int("topic_root", topic_root)
+        if not isinstance(new_title, str) or not new_title:
+            raise ValueError("new_title must be a non-empty str")
+        r = self.client.execute(
+            "UPDATE topics SET title=? WHERE old_root=?",
+            (new_title, topic_root), idempotent=True)
+        return r.rows_written == 1
+
+    def update_topic_top_msg(self, topic_root, top_msg):
+        _pos_int("topic_root", topic_root)
+        _pos_int("top_msg", top_msg)
+        r = self.client.execute(
+            "UPDATE topics SET top_msg=MAX(COALESCE(top_msg,0), ?) "
+            "WHERE old_root=?", (top_msg, topic_root), idempotent=True)
+        return r.rows_written == 1
 
     def _settled_exists(self):
         return ("NOT EXISTS (SELECT 1 FROM uploads u "
@@ -1497,6 +1653,15 @@ UPLOAD_ADD_COLUMNS = {
     "updated_at": "REAL NOT NULL DEFAULT 0",
     "worker_id": "TEXT",
 }
+# Worker dispatch state (panel.js/cron.js): last_dispatch (unixepoch
+# seconds, NULL = never dispatched), last_shards (csv), last_results
+# (JSON). A dispatch_lock created before these columns existed gains
+# them via the same PRAGMA-checked ALTER in _apply_migration_once.
+DISPATCH_LOCK_ADD_COLUMNS = {
+    "last_dispatch": "INTEGER",
+    "last_shards": "TEXT",
+    "last_results": "TEXT",
+}
 NEW_TABLES = [
     "CREATE TABLE IF NOT EXISTS source_manifest ("
     "topic_root INTEGER NOT NULL, old_msg_id INTEGER NOT NULL, "
@@ -1511,7 +1676,8 @@ NEW_TABLES = [
     "CREATE TABLE IF NOT EXISTS dispatch_lock ("
     "id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT, "
     "fencing_token INTEGER NOT NULL DEFAULT 0, "
-    "expires_at REAL NOT NULL DEFAULT 0)",
+    "expires_at REAL NOT NULL DEFAULT 0, "
+    "last_dispatch INTEGER, last_shards TEXT, last_results TEXT)",
     "CREATE TABLE IF NOT EXISTS meta ("
     "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 ]
@@ -1621,6 +1787,16 @@ def _apply_migration_once(client, *, approve_collapse=False,
                 report["added_columns"].append(f"{table}.{col}")
     for stmt in NEW_TABLES:
         client.execute(stmt)
+    # Existing dispatch_lock (created before the Worker columns):
+    # CREATE IF NOT EXISTS above was a no-op for it, so add any
+    # missing last_* columns PRAGMA-checked, preserving the row and
+    # its fencing token. Fresh tables already have them: no ALTER.
+    existing = _table_columns(client, "dispatch_lock")
+    for col, ddl in DISPATCH_LOCK_ADD_COLUMNS.items():
+        if col not in existing:
+            client.execute(
+                f"ALTER TABLE dispatch_lock ADD COLUMN {col} {ddl}")
+            report["added_columns"].append(f"dispatch_lock.{col}")
     client.execute("INSERT OR IGNORE INTO dispatch_lock(id) VALUES (1)")
     client.execute(
         "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "

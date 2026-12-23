@@ -52,6 +52,53 @@ class CliTest(unittest.TestCase):
         self.assertIn("TELEGRAM_SESSION", buf.getvalue())
 
 
+class ExecuteEpochTest(unittest.TestCase):
+    """B3: --execute fails closed without EXPECTED_DB_EPOCH, and a
+    mismatched epoch refuses before any claim."""
+
+    def full_env(self, **extra):
+        return {"GORI_EXECUTE_CONFIRM": "1",
+                **{n: "x" for n in cli.REQUIRED_ENV}, **extra}
+
+    def test_execute_missing_epoch_config_exit4_ledger_untouched(self):
+        args = cli.build_parser().parse_args(
+            ["--execute", "--shard", "0"])
+        for env in (self.full_env(),
+                    self.full_env(EXPECTED_DB_EPOCH=""),
+                    self.full_env(EXPECTED_DB_EPOCH="   ")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                # object() ledger: any touch would AttributeError,
+                # proving the refusal happens before ledger reads.
+                code = cli.execute(args, env=env, ledger=object(),
+                                   transport=object())
+            self.assertEqual(code, 4)
+            self.assertIn("EXPECTED_DB_EPOCH", buf.getvalue())
+
+    def test_execute_epoch_mismatch_refuses_before_claim(self):
+        from gori_fixed.models import FencingError
+        calls = []
+
+        class Ledger:
+            def assert_epoch(self, expected):
+                calls.append(("assert_epoch", expected))
+                raise FencingError("DB epoch mismatch (test)")
+
+            def __getattr__(self, name):
+                raise AssertionError(f"ledger.{name} before epoch ok")
+
+        args = cli.build_parser().parse_args(
+            ["--execute", "--shard", "0"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli.execute(
+                args, env=self.full_env(EXPECTED_DB_EPOCH="epoch-1"),
+                ledger=Ledger(), transport=object())
+        self.assertEqual(code, 3)  # fencing / loop alarm
+        self.assertEqual(calls, [("assert_epoch", "epoch-1")])
+        self.assertIn("epoch", buf.getvalue())
+
+
 class ExecuteWiringTest(unittest.TestCase):
     """CLI + real Engine + sqlite reference ledger + fake transport."""
 
@@ -60,8 +107,10 @@ class ExecuteWiringTest(unittest.TestCase):
         from gori_fixed.models import DestMessage, SourceMessage
 
         inner = Ledger()
+        inner.set_epoch("epoch-test")
         inner.upsert_topic(61731, "Pratham", closed=True, allowed=True)
         inner.set_dest_mapping(61731, 4137)
+        order = []
         msgs = [SourceMessage(61731, 64503 + i, file_name=f"f{i}.mp4",
                               size=100 + i, caption=f"lec {i}",
                               media_kind="video") for i in range(3)]
@@ -69,6 +118,14 @@ class ExecuteWiringTest(unittest.TestCase):
         class LedgerAdapter:
             def __getattr__(self, name):
                 return getattr(inner, name)
+
+            def assert_epoch(self, expected):
+                order.append("assert_epoch")
+                return inner.assert_epoch(expected)
+
+            def claim(self, *a, **kw):
+                order.append("claim")
+                return inner.claim(*a, **kw)
 
             def pending_topics(self, limit=20):
                 return [inner.topic(61731)]
@@ -130,18 +187,37 @@ class ExecuteWiringTest(unittest.TestCase):
                 return {"confirmed_gone": []}
 
         env = {"GORI_EXECUTE_CONFIRM": "1",
+               "EXPECTED_DB_EPOCH": "epoch-test",
                **{n: "x" for n in cli.REQUIRED_ENV}}
         args = cli.build_parser().parse_args(
             ["--execute", "--shard", "0", "--pilot", "2",
              "--topic", "61731"])
         transport = Transport()
+        # B3: CLI must pass the epoch into EngineConfig too (engine
+        # re-asserts in process), not only assert pre-claim itself.
+        import gori_fixed.engine as engine_mod
+        captured = {}
+        real_config = engine_mod.EngineConfig
+
+        def capturing_config(*a, **kw):
+            captured.update(kw)
+            return real_config(*a, **kw)
+
+        engine_mod.EngineConfig = capturing_config
         buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = cli.execute(args, env=env, ledger=LedgerAdapter(),
-                               transport=transport)
+        try:
+            with redirect_stdout(buf):
+                code = cli.execute(args, env=env,
+                                   ledger=LedgerAdapter(),
+                                   transport=transport)
+        finally:
+            engine_mod.EngineConfig = real_config
         self.assertEqual(code, 0, buf.getvalue())
         self.assertEqual(transport.sends, 2)  # pilot cap honoured
         self.assertEqual(len(transport.dest), 2)
+        self.assertEqual(captured.get("expected_epoch"), "epoch-test")
+        self.assertLess(order.index("assert_epoch"),
+                        order.index("claim"))
 
 
 if __name__ == "__main__":
