@@ -144,6 +144,52 @@ async def run_dest_topic(client, *, shard, dest_id, topic_id, limit, env):
     emit(env, event="dest_topic", **r); return r
 
 
+async def run_dest_check(client, *, shard, dest_id, topic_id, msg_id,
+                         limit, env):
+    """READ-ONLY: one dest message's reply/topic fields + topic tail."""
+    import hashlib
+    r = {"shard": shard, "pass": False, "sends": 0, "writes": 0,
+         "msg_id": msg_id, "dest_topic_id": topic_id, "tail": []}
+    try:
+        force_dc_port_80(client); await client.connect(); force_dc_port_80(client)
+        me = await client.get_me()
+        if me is None: raise RuntimeError("get_me None")
+        r["username"] = getattr(me, "username", None)
+        dst = await client.get_entity(dest_id)
+        msgs = await client.get_messages(dst, ids=msg_id)
+        msg = msgs[0] if isinstance(msgs, list) else msgs
+        if msg is None:
+            r["found"] = False
+        else:
+            reply = getattr(msg, "reply_to", None)
+            cap = getattr(msg, "message", "") or ""
+            doc = getattr(msg, "document", None)
+            r.update(found=True,
+                     reply_to_msg_id=getattr(reply, "reply_to_msg_id", None),
+                     reply_to_top_id=getattr(reply, "reply_to_top_id", None),
+                     forum_topic=bool(getattr(reply, "forum_topic", False)),
+                     size=getattr(doc, "size", None) if doc else None,
+                     caption_sha256=hashlib.sha256(cap.encode()).hexdigest()[:12],
+                     caption_prefix=cap[:40])
+        async for m in client.iter_messages(dst, limit=limit,
+                                            reply_to=topic_id):
+            cap = getattr(m, "message", "") or ""
+            r["tail"].append({"id": m.id,
+                              "index": (re.search(r"Index:\s*(\d+)", cap)
+                                        .group(1) if re.search(
+                                            r"Index:\s*(\d+)", cap)
+                                        else None),
+                              "placeholder": cap.lstrip().startswith(
+                                  "[placeholder]")})
+        r["pass"] = True
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
+    finally:
+        try: await client.disconnect()
+        except Exception: pass
+    emit(env, event="dest_check", **r); return r
+
+
 async def run_download_probe(client, *, shard, source_id, msg_id, env):
     """READ-ONLY: first-chunk probes across port/retries configs.
     Each config is a fresh client, sequential, same session."""
@@ -610,7 +656,7 @@ def run_turso(env):
 
 def main(argv=None, environ=None) -> int:
     env = os.environ if environ is None else environ
-    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic","download-probe","diag-probe"), required=True)
+    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic","download-probe","diag-probe","dest-check"), required=True)
     p.add_argument("--shard", default="0"); p.add_argument("--execute", action="store_true")
     p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15); p.add_argument("--msg", type=int, default=64503); p.add_argument("--chat", choices=("old","new"), default="old"); p.add_argument("--control", type=int, default=64504)
     a = p.parse_args(argv)
@@ -622,6 +668,7 @@ def main(argv=None, environ=None) -> int:
             "dest-topic": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","NEW_CHAT_ID"),
             "download-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
             "diag-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID"),
+            "dest-check": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","NEW_CHAT_ID"),
             "bot": ("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH"),
             "turso": ("TURSO_URL","TURSO_DB_TOKEN")}[a.mode]
     missing = [k for k in need if not env.get(k)]
@@ -635,6 +682,10 @@ def main(argv=None, environ=None) -> int:
         print(json.dumps({"event":"bot_token_shape","len":len(t),"colon":t.count(":"),"digits_before_colon":t.split(":")[0].isdigit()}))
     if a.mode == "turso": r = run_turso(env)
     elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
+    elif a.mode == "dest-check": r = asyncio.run(run_dest_check(
+        build_client(env, "account"), shard=a.shard,
+        dest_id=int(env["NEW_CHAT_ID"]), topic_id=a.topic,
+        msg_id=a.msg, limit=a.limit, env=env))
     elif a.mode == "diag-probe": r = asyncio.run(run_diag_probe(
         shard=a.shard, source_id=int(env["OLD_CHAT_ID"]),
         target_id=a.msg, control_id=a.control, env=env))
