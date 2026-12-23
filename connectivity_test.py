@@ -72,7 +72,8 @@ def turso_select(url, token, sql):
 def run_turso(env):
     r = {"shard": "turso", "pass": False, "writes": 0}
     try:
-        url, token = env["TURSO_URL"], env["TURSO_DB_TOKEN"]
+        url, token = env["TURSO_URL"].strip().strip("\"\x27"), env["TURSO_DB_TOKEN"].strip().strip("\"\x27")
+        r["token_len"]=len(token); r["token_dots"]=token.count("."); r["url_scheme"]=url.split("://")[0] if "://" in url else "none"
         if not url or not token: raise RuntimeError("TURSO_URL/TURSO_DB_TOKEN empty")
         r["host"] = url.split("://")[-1].split("/")[0]
         r["uploads_by_status"] = {row[0]: int(row[1]) for row in turso_select(
@@ -103,6 +104,12 @@ def main(argv=None, environ=None) -> int:
     missing = [k for k in need if not env.get(k)]
     if missing:
         print(json.dumps({"event":"config_error","missing":missing})); return 4
+    env = dict(env)
+    for k in ("BOT_TOKEN","TURSO_URL","TURSO_DB_TOKEN"):
+        if env.get(k): env[k] = env[k].strip().strip('"').strip("'")
+    if a.mode == "bot":
+        t = env.get("BOT_TOKEN","")
+        print(json.dumps({"event":"bot_token_shape","len":len(t),"colon":t.count(":"),"digits_before_colon":t.split(":")[0].isdigit()}))
     if a.mode == "turso": r = run_turso(env)
     elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
     else: r = asyncio.run(run_account(build_client(env, "account"), shard=a.shard,
