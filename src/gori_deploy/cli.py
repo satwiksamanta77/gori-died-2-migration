@@ -451,8 +451,42 @@ def _close_transport(transport):
                 error=f"{type(exc).__name__}: {exc}")
 
 
+def _speed_env(env):
+    """(prefetch_depth, slot_recovery_bypass) or raise ValueError.
+
+    GORI_PREFETCH_DEPTH default 0 (pipeline off; append workflow
+    sets 2). GORI_SLOT_RECOVERY_BYPASS default 0 and ONLY the exact
+    value "1" enables the created-dummy bypass -- gate stays 0
+    until the operator audit is done, then flip in the append
+    workflow only. Slot recovery of the dummies themselves is a
+    separate single-edit author-shard run after flood cooldown."""
+    raw_depth = str(env.get("GORI_PREFETCH_DEPTH") or "0").strip()
+    try:
+        depth = int(raw_depth)
+    except ValueError:
+        raise ValueError(
+            "GORI_PREFETCH_DEPTH must be an integer 0..4") from None
+    if not 0 <= depth <= 4:
+        raise ValueError("GORI_PREFETCH_DEPTH must be an integer 0..4")
+    raw_gate = str(env.get("GORI_SLOT_RECOVERY_BYPASS") or "0").strip()
+    if raw_gate not in ("0", "1"):
+        raise ValueError(
+            "GORI_SLOT_RECOVERY_BYPASS must be exactly 0 or 1")
+    return depth, raw_gate == "1"
+
+
 def execute(args, env=None, ledger=None, transport=None):
     env = os.environ if env is None else env
+    try:
+        prefetch_depth, slot_bypass = _speed_env(env)
+    except ValueError as exc:
+        log("config_error", error=str(exc))
+        return 4
+    if getattr(args, "slot_phase", "") and slot_bypass:
+        log("config_error",
+            error="GORI_SLOT_RECOVERY_BYPASS is append-wave only; "
+                  "refusing with --slot-phase")
+        return 4
     if env.get("GORI_EXECUTE_CONFIRM") != "1":
         log("config_error", error="--execute requires GORI_EXECUTE_CONFIRM=1")
         return 4
@@ -519,13 +553,16 @@ def execute(args, env=None, ledger=None, transport=None):
             return execute_slots(args, ledger, transport,
                                  topic_entries, expected_epoch, log)
         return _execute_connected(args, ledger, transport,
-                                  topic_entries, expected_epoch)
+                                  topic_entries, expected_epoch,
+                                  prefetch_depth=prefetch_depth,
+                                  slot_recovery_bypass=slot_bypass)
     finally:
         _close_transport(transport)
 
 
 def _execute_connected(args, ledger, transport, topic_entries,
-                       expected_epoch):
+                       expected_epoch, prefetch_depth=0,
+                       slot_recovery_bypass=False):
     from gori_fixed.engine import Engine, EngineConfig
     from gori_fixed.guarantees import backoff_delay
     from gori_fixed.models import (FencingError, HeadOfLineError,
@@ -565,7 +602,18 @@ def _execute_connected(args, ledger, transport, topic_entries,
             worst = max(worst, 2)
             continue
         worker_id = f"shard-{args.shard}-{os.getpid()}"
-        claim = ledger.claim(topic_root, worker_id, lease_s, budget_s)
+        if slot_recovery_bypass:
+            # Explicit gate=1 only. Ledger validates the exact
+            # created-dummy prefix shape; anything else claims
+            # nothing. Normal waves never send slot rows.
+            claim = ledger.claim(topic_root, worker_id, lease_s,
+                                 budget_s, slot_recovery=True)
+            log("slot_recovery_claim", topic_root=topic_root,
+                claimed=claim is not None,
+                bypass=bool(getattr(claim, "slot_recovery", False)))
+        else:
+            claim = ledger.claim(topic_root, worker_id, lease_s,
+                                 budget_s)
         if claim is None:
             log("topic_not_claimed", topic_root=topic_root)
             continue
@@ -724,7 +772,9 @@ def _execute_connected(args, ledger, transport, topic_entries,
                     placeholder_old_msg_ids=(
                         frozenset(args.placeholder_head)
                         if getattr(args, "placeholder_head", None)
-                        else None)))
+                        else None),
+                    prefetch_depth=prefetch_depth,
+                    send_pace_seconds=3.2 if prefetch_depth else 0.0))
                 chunks, oversize_head = album_chunks(prefix,
                                                      args.batch_size)
                 window_processed, stop_topic = 0, False

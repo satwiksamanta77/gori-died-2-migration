@@ -743,7 +743,14 @@ class TursoLedger:
 
     # -- claim / lease / fencing ---------------------------------------------
     def claim(self, topic_root, worker_id, lease_seconds, budget_seconds,
-              now=None):
+              now=None, slot_recovery=False):
+        """slot_recovery=True: explicit append-wave bypass past
+        CREATED dummies only, validated by
+        gori_fixed.slots.slot_recovery_refusal (mirror of sqlite
+        Ledger.claim). Gate GORI_SLOT_RECOVERY_BYPASS default 0
+        until audit; any other slot shape returns None."""
+        if not isinstance(slot_recovery, bool):
+            raise ValueError("slot_recovery must be bool")
         _pos_int("topic_root", topic_root)
         if not isinstance(worker_id, str) or not worker_id:
             raise ValueError("worker_id must be a non-empty str")
@@ -763,11 +770,61 @@ class TursoLedger:
         # claim returns no row): an ambiguous drop reconciles by
         # re-read -- claimed_by/claimed_at/lease exactly ours means
         # we hold it and the fencing token is recovered from the row.
-        if self._one(
-                "SELECT 1 AS x FROM uploads WHERE topic_root=? AND "
-                "status IN ('slot', 'slot_reserved') LIMIT 1",
-                (topic_root,)):
-            return None  # slot batch active: normal wave must not race
+        slot_rows = self.client.execute(
+            "SELECT old_msg_id, status, new_msg_id FROM uploads "
+            "WHERE topic_root=? AND status IN ('slot', 'slot_reserved') "
+            "ORDER BY old_msg_id", (topic_root,)).rows
+        recovery = False
+        if slot_rows:
+            if not slot_recovery:
+                return None  # slot batch active: normal wave must
+                # not race it (status quo)
+            from gori_fixed.slots import slot_recovery_refusal
+            t0 = self.topic(topic_root)
+            if t0 is None:
+                return None
+            last_slot = max(r["old_msg_id"] for r in slot_rows)
+            prefix_holes = [r["old_msg_id"] for r in
+                            self.client.execute(
+                "SELECT m.old_msg_id FROM source_manifest m "
+                "LEFT JOIN uploads u ON u.topic_root=m.topic_root "
+                "AND u.old_msg_id=m.old_msg_id "
+                "WHERE m.topic_root=? AND m.old_msg_id<=? "
+                "AND (u.status IS NULL OR u.status NOT IN "
+                "('done', 'dead', 'skipped')) "
+                "AND NOT (u.status='slot' AND u.new_msg_id>0) "
+                "ORDER BY m.old_msg_id LIMIT 6",
+                (topic_root, last_slot)).rows]
+            prefix_holes += [r["old_msg_id"] for r in
+                             self.client.execute(
+                "SELECT old_msg_id FROM uploads WHERE topic_root=? "
+                "AND old_msg_id<=? AND status IN ('intent', "
+                "'sent_unverified', 'parked', 'pending', 'failed') "
+                "ORDER BY old_msg_id LIMIT 6",
+                (topic_root, last_slot)).rows]
+            pending_row = self._one(
+                "SELECT MIN(old_msg_id) AS p FROM uploads WHERE "
+                "topic_root=? AND status IN ('intent', "
+                "'sent_unverified', 'parked', 'pending', 'failed')",
+                (topic_root,))
+            # Slot tables exist iff slot mode was ever ensured; slot
+            # rows without them is inconsistent state: refuse.
+            if not self._one(
+                    "SELECT name FROM sqlite_master WHERE "
+                    "type='table' AND name='slot_claims'"):
+                return None
+            live_lease = bool(self._one(
+                "SELECT 1 AS x FROM slot_claims sc "
+                "JOIN slot_batches sb ON sb.batch_id=sc.batch_id "
+                "WHERE sb.topic_root=? AND sc.worker_id IS NOT NULL "
+                "AND sc.lease_expires_at>? LIMIT 1",
+                (topic_root, now)))
+            refusal = slot_recovery_refusal(
+                slot_rows, t0["cursor"], sorted(set(prefix_holes)),
+                pending_row["p"] if pending_row else None, live_lease)
+            if refusal:
+                return None
+            recovery = True
         expires = now + lease_seconds
         saw_ambiguous = False
         for _attempt in range(10):
@@ -792,7 +849,8 @@ class TursoLedger:
                 row = None
             if row is not None:
                 return Claim(topic_root, worker_id, row["fencing_token"],
-                             row["lease_expires_at"])
+                             row["lease_expires_at"],
+                             slot_recovery=recovery)
             if not saw_ambiguous:
                 return None  # clean CAS loss: held / not claimable
             t = self.topic(topic_root)
@@ -802,7 +860,8 @@ class TursoLedger:
                     and t["lease_expires_at"] is not None
                     and abs(t["lease_expires_at"] - expires) < 1e-6):
                 return Claim(topic_root, worker_id, t["fencing_token"],
-                             t["lease_expires_at"])
+                             t["lease_expires_at"],
+                             slot_recovery=recovery)
             if (t and t["lease_expires_at"] is not None
                     and t["lease_expires_at"] > now
                     and t["claimed_by"] != worker_id):
@@ -1384,6 +1443,11 @@ class TursoLedger:
                             f"{claim.topic_root}")
                 for it in items:
                     for row in by_old.get(it["msg"].old_msg_id, []):
+                        if row["status"] in ("slot", "slot_reserved"):
+                            raise HeadOfLineError(
+                                f"old_msg_id={it['msg'].old_msg_id} "
+                                "is a slot row; normal settle refused "
+                                "(author shard edits dummy in place)")
                         if row["fingerprint"] not in (
                                 "", None, it["msg"].fingerprint):
                             raise HeadOfLineError(
@@ -1451,12 +1515,24 @@ class TursoLedger:
                     "FROM source_manifest m WHERE m.topic_root=? "
                     f"AND m.old_msg_id > ? AND {self._settled_exists()}), "
                     f"{INT64_MAX}))")
+                # Slot-recovery: prefix is the settled prefix from
+                # the cursor (first unsettled = dummy), never past
+                # it. Non-recovery keeps the furthest-based prefix
+                # (holes raise + roll back below either way).
+                prefix_after = (t["cursor"] if getattr(
+                    claim, "slot_recovery", False) else furthest)
                 prefix_args = (claim.topic_root, claim.topic_root,
-                               furthest)
+                               prefix_after)
                 tail = s.execute_many([
-                    ("SELECT m.old_msg_id FROM source_manifest m "
+                    ("SELECT m.old_msg_id, u.status, u.new_msg_id "
+                     "FROM source_manifest m "
+                     "LEFT JOIN uploads u "
+                     "ON u.topic_root=m.topic_root "
+                     "AND u.old_msg_id=m.old_msg_id "
                      "WHERE m.topic_root=? AND m.old_msg_id > ? "
-                     f"AND m.old_msg_id < ? AND {self._settled_exists()} "
+                     "AND m.old_msg_id < ? "
+                     "AND (u.status IS NULL OR u.status NOT IN "
+                     "('done', 'dead', 'skipped')) "
                      "ORDER BY m.old_msg_id LIMIT 21",
                      (claim.topic_root, t["cursor"], furthest)),
                     (f"SELECT {prefix_sql} AS p", prefix_args),
@@ -1470,8 +1546,14 @@ class TursoLedger:
                      f"{self._settled_exists()})",
                      (claim.topic_root, claim.topic_root)),
                 ], idempotent=True)
-                holes = [r["old_msg_id"] for r in tail[0].rows]
-                if holes:
+                hole_rows = tail[0].rows
+                holes = [r["old_msg_id"] for r in hole_rows]
+                dummy_holes = bool(holes) and getattr(
+                    claim, "slot_recovery", False) and all(
+                        r["status"] == "slot"
+                        and isinstance(r["new_msg_id"], int)
+                        and r["new_msg_id"] > 0 for r in hole_rows)
+                if holes and not dummy_holes:
                     shown = holes[:20] + (["..."] if len(holes) > 20 else [])
                     raise HeadOfLineError(
                         f"head-of-line: cannot settle up to {furthest} "

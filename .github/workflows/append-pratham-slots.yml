@@ -75,7 +75,8 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "1"
+      GORI_PARALLEL_CONNECTIONS: "1"  # single edit, no parallel (case2 recovery)
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -100,6 +101,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
       - name: Run slot phase (shard 0 session only)
         shell: bash
         env:
@@ -145,7 +157,8 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "1"
+      GORI_PARALLEL_CONNECTIONS: "1"  # single edit, no parallel (case2 recovery)
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -170,6 +183,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
       - name: Run slot phase (shard 0 session only)
         shell: bash
         env:
@@ -215,7 +239,8 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "1"
+      GORI_PARALLEL_CONNECTIONS: "1"  # single edit, no parallel (case2 recovery)
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -240,6 +265,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
       - name: Run slot phase (shard 1 session only)
         shell: bash
         env:
@@ -285,7 +321,8 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "1"
+      GORI_PARALLEL_CONNECTIONS: "1"  # single edit, no parallel (case2 recovery)
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -310,6 +347,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
       - name: Run slot phase (shard 2 session only)
         shell: bash
         env:
@@ -355,7 +403,8 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "1"
+      GORI_PARALLEL_CONNECTIONS: "1"  # single edit, no parallel (case2 recovery)
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -380,6 +429,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
       - name: Run slot phase (shard 3 session only)
         shell: bash
         env:
@@ -425,7 +485,8 @@ jobs:
       PILOT_RAW: ${{ inputs.pilot }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"
-      GORI_PARALLEL_CONNECTIONS: "1"
+      GORI_PARALLEL_CONNECTIONS: "1"  # single edit, no parallel (case2 recovery)
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate slot guards
         shell: bash
@@ -450,6 +511,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
       - name: Run slot phase (shard 4 session only)
         shell: bash
         env:

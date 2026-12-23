@@ -200,8 +200,8 @@ class TestRequirements(unittest.TestCase):
     def test_pinned_telethon_no_requests(self):
         text = read(REQUIREMENTS)
         self.assertIn("telethon==1.46.0", text)
+        self.assertIn("cryptg==0.6.1", text)
         self.assertNotRegex(text, r"(?m)^requests")
-        self.assertNotRegex(text, r"(?m)^cryptg")
         for line in text.splitlines():
             line = line.strip()
             if line and not line.startswith("#"):

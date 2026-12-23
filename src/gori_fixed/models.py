@@ -335,6 +335,15 @@ class Claim:
     worker_id: str
     fencing_token: int
     lease_expires_at: float
+    # Explicit slot-recovery append wave (see ledger.claim): the
+    # claim holder may settle normal pending rows AFTER created
+    # placeholder dummies (status='slot' WITH dest id) while those
+    # slot rows stay unsettled for in-place edit by their author
+    # shards. Default False = normal wave refuses slot topics.
+    # Only ledger.claim(slot_recovery=True) may set this, after
+    # validating the settled+slot prefix shape; never set it by
+    # hand to bypass the gate.
+    slot_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -393,6 +402,15 @@ class DefiniteSendError(RuntimeError):
     def __init__(self, message="definite send failure", meta=None):
         super().__init__(message)
         self.meta = meta
+
+
+class PreparedHandleExpiredError(DefiniteSendError):
+    """A prefetched upload handle (InputFileBig parts) was rejected
+    or aged out BEFORE any message committed. Definite by
+    construction: the engine may reprepare once (fresh download +
+    parts upload) and commit that, with no duplicate risk -- the
+    expired handle created no message. Never raise this for an
+    outcome that might have committed; that stays Ambiguous."""
 
 
 class FloodWaitError(RuntimeError):

@@ -7,10 +7,24 @@ per-part latency that caps a leg near 1MB/s regardless of bandwidth --
 the observed wave rate (~3 files/13min at ~133MB avg = ~0.5MB/s
 combined down+up) matches that model exactly.
 
-This module moves 512KB parts (the MTProto maximum) over N parallel
-MTProtoSender connections to the file's DC (download) / home DC
-(upload), the same approach as FastTelethon / mautrix-telegram's
-parallel_file_transfer. It is deliberately PRE-COMMIT ONLY:
+Chunk sizes differ by direction (verified 2026-12-23 against
+core.telegram.org/api/files): UPLOAD parts are capped at 512KiB
+(``524288 % part_size == 0``; FILE_PART_TOO_BIG above 512KB), while
+DOWNLOAD ``upload.getFile`` with ``precise=True`` allows
+``limit <= 1048576`` (offset/limit divisible by 1KB; without precise,
+offset/limit divisible by 4KB and 1MiB divisible by limit -- an
+aligned 1MiB chunk satisfies both). Telethon's high-level
+download_media caps chunks at 512KiB client-side
+(telethon/client/downloads.py MAX_CHUNK_SIZE); the raw
+GetFileRequest used here does not. Pyrogram likewise documents a
+1MiB download chunk maximum. So: download 1MiB precise chunks,
+upload 512KiB Save(Big)FilePart parts, over N parallel MTProtoSender
+connections to the file's DC (download) / home DC (upload), the
+same approach as FastTelethon / mautrix-telegram's
+parallel_file_transfer. If a DC still rejects limit=1MiB
+(LIMIT_INVALID), download retries once at 512KiB parallel chunks
+before the adapter's sequential fallback. It is deliberately
+PRE-COMMIT ONLY:
 
   * download_parts writes a local file; nothing is sent.
   * upload_parts uploads Save(Big)FilePart parts and returns an
@@ -35,15 +49,19 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import math
 import os
 
 __all__ = ["ParallelTransferError", "CdnRedirectError", "PART_SIZE",
+           "DOWNLOAD_PART_SIZE", "UPLOAD_PART_SIZE",
            "BIG_FILE_THRESHOLD", "plan_parts", "connection_count_for",
            "download_parts", "upload_parts", "SenderPool",
            "ParallelTransferrer"]
 
-PART_SIZE = 512 * 1024                    # MTProto max part size
+UPLOAD_PART_SIZE = 512 * 1024   # Save(Big)FilePart cap (official)
+DOWNLOAD_PART_SIZE = 1024 * 1024  # getFile precise limit cap (official)
+PART_SIZE = UPLOAD_PART_SIZE     # back-compat alias (upload part size)
 BIG_FILE_THRESHOLD = 10 * 1024 * 1024     # >10MB => SaveBigFilePart
 MAX_CONNECTIONS = 8
 
@@ -74,7 +92,8 @@ def plan_parts(size, part_size=PART_SIZE):
     return parts
 
 
-def connection_count_for(size, max_connections, min_bytes):
+def connection_count_for(size, max_connections, min_bytes,
+                         part_size=PART_SIZE):
     """0 = do not parallelize (too small / disabled). Otherwise scale
     with size (FastTelethon shape, full count at 32MB here because our
     max is 4-8 connections, not upstream's 20), clamped to
@@ -83,7 +102,7 @@ def connection_count_for(size, max_connections, min_bytes):
     if not max_connections or int(size) < int(min_bytes) or int(size) <= 0:
         return 0
     scaled = math.ceil((int(size) / (32 * 1024 * 1024)) * max_connections)
-    part_count = math.ceil(int(size) / PART_SIZE)
+    part_count = math.ceil(int(size) / int(part_size))
     return max(1, min(max_connections, scaled, part_count))
 
 
@@ -105,8 +124,13 @@ def _is_transient(exc):
         "disconnected", "temporarily", "unsuccessful", "request was"))
 
 
+def _is_limit_invalid(exc):
+    text = (type(exc).__name__ + " " + str(exc)).lower().replace("_", "")
+    return "limitinvalid" in text or "limit invalid" in str(exc).lower()
+
+
 async def download_parts(fetch, size, path, connections,
-                         part_size=PART_SIZE):
+                         part_size=DOWNLOAD_PART_SIZE):
     """Fetch all parts concurrently, pwrite each at its offset.
 
     ``fetch(worker_id, index, offset, length) -> bytes`` must return
@@ -166,7 +190,7 @@ async def download_parts(fetch, size, path, connections,
 
 
 async def upload_parts(send, size, path, connections,
-                       part_size=PART_SIZE):
+                       part_size=UPLOAD_PART_SIZE):
     """Read parts from ``path`` (pread) and send concurrently.
 
     ``send(worker_id, index, data)`` returns truthy/None on success,
@@ -326,9 +350,11 @@ async def _create_telethon_sender(client, dc_id, dc_port):
 def _default_builders():
     from telethon.tl import functions, types
     return {
-        "get_file": lambda location, offset, limit:
+        # precise=True: official rule allows limit up to 1MiB with
+        # 1KB divisibility (aligned 1MiB chunks satisfy it exactly).
+        "get_file": lambda location, offset, limit, precise=True:
             functions.upload.GetFileRequest(
-                location, offset=offset, limit=limit),
+                location, offset=offset, limit=limit, precise=precise),
         "save_big": lambda file_id, index, count, data:
             functions.upload.SaveBigFilePartRequest(
                 file_id, index, count, data),
@@ -359,7 +385,9 @@ class ParallelTransferrer:
     ``session.dc_id`` (real Telethon does)."""
 
     def __init__(self, client, dc_port=80, max_connections=4,
-                 min_bytes=8 * 1024 * 1024, part_size=PART_SIZE,
+                 min_bytes=8 * 1024 * 1024, part_size=None,
+                 download_part_size=DOWNLOAD_PART_SIZE,
+                 upload_part_size=UPLOAD_PART_SIZE,
                  pool=None, builders=None, location_resolver=None,
                  file_id_factory=None, part_retries=3):
         self.client = client
@@ -367,7 +395,23 @@ class ParallelTransferrer:
         self.max_connections = max(
             1, min(int(max_connections), MAX_CONNECTIONS))
         self.min_bytes = int(min_bytes)
-        self.part_size = int(part_size)
+        if part_size is not None:
+            # Legacy single knob (tests): applies to both directions,
+            # still bound by the official caps below.
+            download_part_size = upload_part_size = int(part_size)
+        self.download_part_size = int(download_part_size)
+        self.upload_part_size = int(upload_part_size)
+        if not (0 < self.download_part_size <= DOWNLOAD_PART_SIZE
+                and self.download_part_size % 1024 == 0):
+            raise ValueError(
+                "download_part_size must be <= 1MiB and divisible "
+                "by 1KB (getFile precise rule)")
+        if not (0 < self.upload_part_size <= UPLOAD_PART_SIZE
+                and UPLOAD_PART_SIZE % self.upload_part_size == 0):
+            raise ValueError(
+                "upload_part_size must divide 512KiB "
+                "(Save(Big)FilePart official rule)")
+        self.part_size = self.upload_part_size  # back-compat
         self.pool = pool or SenderPool(
             client, dc_port=dc_port, max_senders=self.max_connections)
         self._builders = builders
@@ -377,9 +421,10 @@ class ParallelTransferrer:
         self.part_retries = max(1, int(part_retries))
         self._lock = asyncio.Lock()
 
-    def connections_for(self, size):
-        return connection_count_for(size, self.max_connections,
-                                    self.min_bytes)
+    def connections_for(self, size, part_size=None):
+        return connection_count_for(
+            size, self.max_connections, self.min_bytes,
+            part_size=part_size or self.upload_part_size)
 
     def _b(self):
         if self._builders is None:
@@ -405,10 +450,25 @@ class ParallelTransferrer:
         raise last
 
     async def download(self, raw_msg, size, path):
-        """Parallel-download raw_msg's media to path. Raises
-        ParallelTransferError (fallback-safe), FloodWait-shaped or
-        file-reference errors (caller policy) unchanged."""
-        connections = self.connections_for(size)
+        """Parallel-download raw_msg's media to path in 1MiB precise
+        getFile chunks. Raises ParallelTransferError (fallback-safe),
+        FloodWait-shaped or file-reference errors (caller policy)
+        unchanged. A LIMIT_INVALID rejection of the 1MiB limit
+        retries ONCE at 512KiB parallel chunks (pre-commit, partial
+        file already removed); flood/file-ref never retry here."""
+        try:
+            return await self._download_chunks(
+                raw_msg, size, path, self.download_part_size)
+        except Exception as exc:
+            if (self.download_part_size > UPLOAD_PART_SIZE
+                    and _is_limit_invalid(exc)
+                    and not _is_flood(exc) and not _is_file_ref(exc)):
+                return await self._download_chunks(
+                    raw_msg, size, path, UPLOAD_PART_SIZE)
+            raise
+
+    async def _download_chunks(self, raw_msg, size, path, chunk_size):
+        connections = self.connections_for(size, part_size=chunk_size)
         if not connections:
             raise ParallelTransferError(
                 f"size {size} below parallel threshold {self.min_bytes}")
@@ -420,12 +480,28 @@ class ParallelTransferrer:
             senders = await self.pool.acquire(dc_id, connections)
             broken = []
             try:
+                get_file = builders["get_file"]
+                try:
+                    _params = inspect.signature(get_file).parameters
+                    _precise_ok = ("precise" in _params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in _params.values()))
+                except (TypeError, ValueError):
+                    _precise_ok = False
+
                 async def fetch(worker_id, index, offset, length):
                     sender = senders[worker_id]
+                    # Request the FULL chunk limit even for the tail
+                    # part: limit stays 1KB-divisible under precise
+                    # (tail length is arbitrary); server returns the
+                    # short remainder at EOF.
+                    if _precise_ok:
+                        request = get_file(location, offset, chunk_size,
+                                           precise=True)
+                    else:
+                        request = get_file(location, offset, chunk_size)
                     try:
-                        result = await self._call_part(
-                            sender, builders["get_file"](
-                                location, offset, length))
+                        result = await self._call_part(sender, request)
                     except Exception as exc:
                         if not (_is_flood(exc) or _is_file_ref(exc)):
                             broken.append(sender)
@@ -434,10 +510,14 @@ class ParallelTransferrer:
                         raise CdnRedirectError(
                             "server redirected download to CDN DC; "
                             "sequential path owns CDN handling")
-                    return builders["result_bytes"](result)
+                    data = builders["result_bytes"](result)
+                    # Tail request asked for a full chunk; keep
+                    # exactly this part's bytes (download_parts
+                    # verifies the length, so a short read errors).
+                    return data[:length] if data is not None else data
 
                 return await download_parts(
-                    fetch, size, path, connections, self.part_size)
+                    fetch, size, path, connections, chunk_size)
             finally:
                 self.pool.release(dc_id, senders, broken=broken)
 
@@ -448,13 +528,14 @@ class ParallelTransferrer:
         expire) and falls back. file_name rides on the handle:
         Telethon's send_file derives filename/image/video detection
         from handle.name, exactly as from a path."""
-        connections = self.connections_for(size)
+        connections = self.connections_for(
+            size, part_size=self.upload_part_size)
         if not connections:
             raise ParallelTransferError(
                 f"size {size} below parallel threshold {self.min_bytes}")
         builders = self._b()
         file_id = self._file_id_factory()
-        part_count = math.ceil(int(size) / self.part_size)
+        part_count = math.ceil(int(size) / self.upload_part_size)
         is_big = int(size) > BIG_FILE_THRESHOLD
         md5 = ""
         if not is_big:
@@ -484,7 +565,7 @@ class ParallelTransferrer:
                         raise
 
                 await upload_parts(send, size, path, connections,
-                                   self.part_size)
+                                   self.upload_part_size)
             finally:
                 self.pool.release(dc_id, senders, broken=broken)
         if is_big:

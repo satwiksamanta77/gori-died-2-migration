@@ -195,6 +195,48 @@ workflow), snapshot, delete nothing until join identifies keep-copy
 (site-linked wins). DB: rollback.sql; sibling-collapse needs the
 approved export. Workers: redeploy previous version.
 
+## Gemini speed rollout (2026-12-23, local only, not dispatched)
+
+- cryptg==0.6.1 pinned (py>=3.11, workflows 3.12). Append + slots
+  workflows assert `import cryptg`, log `crypto_backend=...`, and set
+  `GORI_REQUIRE_CRYPTG=1`: missing Rust AES backend fails the wave
+  instead of silently running pure-Python pyaes.
+- Chunk sizes by direction (official core.telegram.org/api/files):
+  download `upload.getFile` precise=True 1MiB chunks x4 connections
+  (limit<=1048576; a LIMIT_INVALID rejection retries once at 512KiB
+  parallel, then sequential fallback); upload SaveBigFilePart stays
+  512KiB x4 (524288 % part_size == 0, FILE_PART_TOO_BIG above).
+  Telethon's 512KiB download cap is client-side only; raw
+  GetFileRequest is used. `flood_sleep_threshold=0` retained.
+- Prefetch pipeline: append workflow `GORI_PREFETCH_DEPTH=2`
+  (default 0 everywhere else). Adapter prepare/commit split:
+  prepare = download + upload-parts, NO message; one worker prepares
+  next singles while the single ordered commit gate sends current,
+  pace >=3.2s between commits, 6GiB prepared-disk budget
+  (`GORI_PREFETCH_DISK_GB`). Intent before commit, ambiguous =
+  verify/adopt, expired handle = reprepare once, prepare flood =
+  engine flood sleep then normal send, definite prepare failure =
+  normal-send fallback. Albums/text/oversize/slot rows never
+  prefetch.
+- AIMD flood buckets getfile/savepart/send/edit/search: flood halves
+  that bucket's part concurrency / doubles send pace; additive
+  recovery on flood-free successes only. Per-file JSON
+  `file_timing` lines: dl/ul/send/edit seconds + MB/s, bytes, flood
+  count/seconds by bucket, AIMD snapshot; `phase_timing` for search.
+- Slot-recovery bypass: `GORI_SLOT_RECOVERY_BYPASS=0` in the append
+  workflow — GATE STAYS 0 UNTIL OPERATOR AUDIT DONE. When flipped to
+  1 for an append wave only, ledger claim validates the exact shape
+  (every slot row a created dummy with increasing dest id, cursor
+  before first dummy, no non-dummy prefix hole, normal pending after
+  last dummy, no live slot lease) and the engine sends pending after
+  the dummies (order preserved; dummy anchor verified in dest
+  snapshot; new id must exceed anchor). Cursor stays at the settled
+  prefix; slot rows are never created/sent/edited by a normal wave.
+  Dummy recovery itself (64547 shard2 / 64548 shard3) is case 2:
+  ONE edit at a time by the author shard, no parallel edits, after
+  flood cooldown, direct-by-id verify; cursor advances only when the
+  prefix actually settles.
+
 ## Honest gaps (plain words)
 
 - No live proof yet: Telethon random_id raw path, Turso baton

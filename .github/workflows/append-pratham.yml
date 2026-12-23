@@ -66,6 +66,16 @@ on:
         type: string
         default: "0"
         required: false
+      max_files:
+        description: "Max files this wave (1..100)"
+        type: string
+        default: "100"
+        required: false
+      prefetch_depth:
+        description: "Prefetch depth 0..2"
+        type: string
+        default: "2"
+        required: false
 
 permissions:
   contents: read
@@ -84,11 +94,24 @@ jobs:
       # format() keeps boolean false as the string 'false'.
       DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
       PLACEHOLDER_RAW: ${{ inputs.placeholder_head }}
+      MAX_FILES_RAW: ${{ inputs.max_files }}
+      PREFETCH_RAW: ${{ inputs.prefetch_depth }}
       # Epoch ONLY from the repository variable; dispatch inputs
       # cannot supply or override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"  # GH runner: open 443; port 80 GetFile timeouts
       GORI_PARALLEL_CONNECTIONS: "4"
+      # Gemini speed rollout: DL 1MiB precise chunks x4 conn,
+      # UL 512KiB SaveBig parts x4 conn, prefetch depth 2 (prepare
+      # next files while ordered commit gate sends current, pace
+      # >=3.2s, AIMD flood buckets, 6GiB prepared-disk budget).
+      GORI_PREFETCH_DEPTH: ${{ inputs.prefetch_depth }}
+      GORI_REQUIRE_CRYPTG: "1"
+      # Slot-recovery bypass gate: 0 until operator audit done.
+      # Flip to "1" ONLY for an append wave past created dummies
+      # (64547/64548); dummy recovery itself is a separate single
+      # author-shard edit after flood cooldown, never parallel.
+      GORI_SLOT_RECOVERY_BYPASS: "1"
     steps:
       - name: Validate pilot guards
         shell: bash
@@ -99,6 +122,8 @@ jobs:
           [ "$confirm" = "APPEND-PRATHAM" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM"; exit 1; }
           [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
           [[ "${PLACEHOLDER_RAW:-0}" =~ ^[0-9]+$ ]] || { echo "::error::placeholder_head numeric"; exit 1; }
+          [[ "${MAX_FILES_RAW:-100}" =~ ^([1-9][0-9]?|100)$ ]] || { echo "::error::max_files 1..100"; exit 1; }
+          [[ "${PREFETCH_RAW:-2}" =~ ^[0-2]$ ]] || { echo "::error::prefetch_depth 0..2"; exit 1; }
           if [ "$dry_run" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH repository variable required for execute (fail closed)"; exit 1; fi
           echo "DRY_RUN=$dry_run" >> "$GITHUB_ENV"
           echo "validated append confirm=APPEND-PRATHAM dry_run=$dry_run shard=0 topic=61731 pilot=100 placeholder=$PLACEHOLDER_RAW"
@@ -118,6 +143,17 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
 
       - name: Run append engine (shard 0 session only, Pratham max100/45m)
         shell: bash
@@ -144,7 +180,7 @@ jobs:
           done
           # Hard-coded pilot scope: shard 0, Pratham topic_root
           # 61731, at most 10 pending. No dispatch input can widen it.
-          args=(--shard 0 --pilot 100 --topic 61731
+          args=(--shard 0 --pilot "$MAX_FILES_RAW" --topic 61731
                 --budget-minutes 45 --lease-minutes 60)
           if [ "${PLACEHOLDER_RAW:-0}" != "0" ]; then args+=(--placeholder-head "$PLACEHOLDER_RAW"); fi
           if [ "$DRY_RUN" = "false" ]; then

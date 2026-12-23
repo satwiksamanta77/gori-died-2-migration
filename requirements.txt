@@ -2,9 +2,12 @@
 # Pinned exactly; no floating ranges. Python 3.12 (workflow setup-python).
 #
 # telethon 1.46.0 is the version proven on the InstaBox scan machine.
-# cryptg is deliberately OMITTED: no version was verified in this task,
-# and Telethon works without it (slower crypto, same protocol). Add it
-# pinned only after verifying a real version + wheel for the runner.
+# cryptg 0.6.1 (requires Python >=3.11; workflows run 3.12) is
+# Telethon's Rust AES-IGE backend: without it Telethon silently
+# falls back to pure-Python pyaes and part crypto caps transfer
+# speed. Append/slots workflows assert the import + log the backend
+# and set GORI_REQUIRE_CRYPTG=1 (fail closed, never slow-backend).
 # requests is deliberately absent: the engine uses stdlib urllib for
 # Turso HTTP, so there is no second HTTP stack to audit.
 telethon==1.46.0
+cryptg==0.6.1

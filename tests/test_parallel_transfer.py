@@ -262,7 +262,8 @@ class TransferrerTests(unittest.TestCase):
     def test_download_parallel_exact_and_pooled(self):
         data = os.urandom(9 * MB + 123)
         client = FakeClient(data)
-        transferrer = make_transferrer(client, part_size=MB)
+        transferrer = make_transferrer(
+            client, part_size=None, download_part_size=MB)
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "lec.mp4")
             run(transferrer.download(object(), len(data), path))
@@ -317,8 +318,11 @@ class TransferrerTests(unittest.TestCase):
     def test_upload_big_handle_parts(self):
         size = BIG_FILE_THRESHOLD + 5000
         client = FakeClient()
+        # Upload parts are capped at 512KiB (official rule), so a
+        # 10MiB+5000 file is 21 SaveBigFilePart parts, not 11x1MiB.
         transferrer = make_transferrer(
-            client, min_bytes=1024, part_size=MB)
+            client, min_bytes=1024, part_size=None,
+            upload_part_size=512 * 1024)
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "lec.mp4")
             with open(path, "wb") as fh:
@@ -327,10 +331,10 @@ class TransferrerTests(unittest.TestCase):
         self.assertEqual(handle.kind, "big")
         self.assertEqual(handle.id, 424242)
         self.assertEqual(handle.name, "lec.mp4")
-        self.assertEqual(handle.parts, 11)
+        self.assertEqual(handle.parts, 21)
         sent = sorted(req[2] for _, req in client.calls)
-        self.assertEqual(sent, list(range(11)))
-        self.assertTrue(all(req[0] == "big" and req[3] == 11
+        self.assertEqual(sent, list(range(21)))
+        self.assertTrue(all(req[0] == "big" and req[3] == 21
                             for _, req in client.calls))
         # Upload parts go to the home DC (2), not the file DC.
         self.assertTrue(all(dc == 2 for dc, _ in client.calls))

@@ -36,8 +36,15 @@ from .models import (UPLOAD_CEILING_BYTES, AmbiguousSendError, Claim,
                      superseded_key,
                      DefiniteSendError, DestMessage, FloodWaitError,
                      FencingError, HeadOfLineError, LeaseLost, LoopAlarm,
+                     PreparedHandleExpiredError,
                      SourceMessage, TopicResult, build_payload,
                      topic_random_id)
+
+# Gemini speed rollout: minimum spacing between SendMedia commits
+# when the prefetch pipeline is on. Floods raise the pace above this
+# floor via the transport's AIMD controller; it never drops below.
+PREFETCH_MIN_SEND_PACE_SECONDS = 3.2
+PREFETCH_DEFAULT_DISK_BUDGET_BYTES = 6 * 1024 ** 3
 
 
 class Transport(Protocol):
@@ -53,6 +60,14 @@ class Transport(Protocol):
     def delete_messages(self, dest_topic_id: int, new_msg_ids: list) -> dict: ...
     def get_message(self, new_msg_id: int): ...
     def send_album(self, dest_topic_id: int, msgs: list, captions: list) -> list: ...
+    # Optional prefetch split (duck-typed; pipeline stays off when
+    # absent): prepare = download + upload-parts ONLY, no message;
+    # commit_prepared = the single ordered SendMedia gate;
+    # discard_prepared = cleanup, idempotent.
+    def prepare(self, dest_topic_id: int, msg: SourceMessage): ...
+    def commit_prepared(self, dest_topic_id: int, msg: SourceMessage,
+                        caption: str, prepared) -> int: ...
+    def discard_prepared(self, prepared) -> None: ...
 
 
 @dataclass
@@ -79,6 +94,15 @@ class EngineConfig:
     # slice of the topic. Guard/completeness excess alarms judge
     # against this, not the slice, so settled legit repeats outside
     # the slice never false-alarm. None = messages is the full list.
+    prefetch_depth: int = 0   # 0 = OFF (status quo sequential send);
+    # >0 = prepare up to N next single files (download + upload
+    # parts, NO message) in one background worker while the ordered
+    # commit gate sends the current file. Opt-in per wave via
+    # GORI_PREFETCH_DEPTH (append workflow sets 2).
+    prefetch_disk_budget_bytes: int = PREFETCH_DEFAULT_DISK_BUDGET_BYTES
+    send_pace_seconds: float = 0.0  # min spacing between commits;
+    # forced to >= PREFETCH_MIN_SEND_PACE_SECONDS when prefetch on.
+    # The transport AIMD controller may raise it after send floods.
 
     def __post_init__(self):
         for name in ("lease_seconds", "budget_seconds",
@@ -123,8 +147,158 @@ class EngineConfig:
                 raise ValueError(
                     "placeholder_old_msg_ids must be positive ints")
             self.placeholder_old_msg_ids = frozenset(ids)
+        if isinstance(self.prefetch_depth, bool) \
+                or not isinstance(self.prefetch_depth, int) \
+                or not 0 <= self.prefetch_depth <= 4:
+            raise ValueError("prefetch_depth must be an int 0..4")
+        if isinstance(self.prefetch_disk_budget_bytes, bool) \
+                or not isinstance(self.prefetch_disk_budget_bytes, int) \
+                or self.prefetch_disk_budget_bytes <= 0:
+            raise ValueError(
+                "prefetch_disk_budget_bytes must be a positive int")
+        if isinstance(self.send_pace_seconds, bool) \
+                or not isinstance(self.send_pace_seconds, (int, float)) \
+                or not math.isfinite(self.send_pace_seconds) \
+                or self.send_pace_seconds < 0:
+            raise ValueError("send_pace_seconds must be finite >= 0")
+        self.send_pace_seconds = float(self.send_pace_seconds)
+        if self.prefetch_depth > 0:
+            # Pipeline commits are paced, always: preparing ahead
+            # must not turn into burst-sending into a send flood.
+            self.send_pace_seconds = max(
+                self.send_pace_seconds, PREFETCH_MIN_SEND_PACE_SECONDS)
         if self.budget_seconds >= self.lease_seconds:
             raise ValueError("budget must be < lease (old: 48 > 40)")
+
+
+class _PrefetchPipeline:
+    """Depth-N prepare-ahead for single files, one worker thread.
+
+    Prepare is PRE-COMMIT ONLY (download + Save(Big)FilePart parts;
+    no message exists), so it may run before the file's ledger
+    intent: a crash leaves orphan parts that expire server-side,
+    never a copy. Intent -> guard/verify -> paced commit -> confirm
+    still happen in the existing order on the main thread, one
+    commit at a time, in old_msg_id order. One worker (not N) keeps
+    pooled part-connections (DL 4 / UL 4 inside each prepare) from
+    oversubscribing and bounds disk to the budget: scheduled +
+    ready bytes never exceed ``budget_bytes``; a file that does not
+    fit is simply not prefetched and sends the normal way.
+    """
+
+    def __init__(self, transport, dest_topic_id, depth, budget_bytes,
+                 max_attempts, placeholder_old_msg_ids):
+        from concurrent.futures import ThreadPoolExecutor
+        self.transport = transport
+        self.dest_topic_id = dest_topic_id
+        self.depth = depth
+        self.budget_bytes = budget_bytes
+        self.max_attempts = max_attempts
+        self.placeholder_old_msg_ids = placeholder_old_msg_ids or frozenset()
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="gori-prefetch")
+        self._futures = {}       # old_msg_id -> (msg, future)
+        self._reserved = 0       # scheduled+ready bytes (engine side)
+        self._closed = False
+
+    def _eligible(self, msg, uploads_map):
+        if msg.grouped_id is not None or msg.kind != "media":
+            return False
+        if msg.media_kind in ("unknown", "missing", "service",
+                              "placeholder", "poll", "text"):
+            return False
+        if not msg.size or msg.size > UPLOAD_CEILING_BYTES:
+            return False
+        if msg.old_msg_id in self.placeholder_old_msg_ids:
+            return False
+        row = uploads_map.get(msg.old_msg_id) or {}
+        if row.get("status") in SETTLED + ("slot", "slot_reserved"):
+            return False   # settled needs no file; slot rows are
+            # NEVER prepared/sent by a normal wave (author edits)
+        if (row.get("attempts") or 0) >= self.max_attempts:
+            return False
+        return True
+
+    def schedule_ahead(self, messages, from_index, uploads_map):
+        """Prepare the next contiguous eligible singles after
+        ``from_index`` until depth/budget. Settled rows are stepped
+        over; the first unsettled ineligible row (album/text/park
+        shape) stops the scan -- preparing past a head that may park
+        only wastes disk/bandwidth."""
+        if self._closed:
+            return
+        j = from_index + 1
+        while len(self._futures) < self.depth and j < len(messages):
+            msg = messages[j]
+            j += 1
+            row = uploads_map.get(msg.old_msg_id) or {}
+            if row.get("status") in SETTLED:
+                continue
+            if msg.old_msg_id in self._futures:
+                continue
+            if not self._eligible(msg, uploads_map):
+                break
+            if self._reserved + msg.size > self.budget_bytes:
+                break   # budget stop: normal send when reached
+            future = self._executor.submit(
+                self.transport.prepare, self.dest_topic_id, msg)
+            self._futures[msg.old_msg_id] = (msg, future)
+            self._reserved += msg.size
+
+    def take(self, msg):
+        """Prepared handle for msg, or None if not prefetched.
+        Blocks only if its prepare is still running (that download/
+        upload time is owed either way). Prepare exceptions
+        propagate: FloodWait -> engine flood policy; anything else
+        -> caller falls back to the normal send path."""
+        entry = self._futures.pop(msg.old_msg_id, None)
+        if entry is None:
+            return None
+        _m, future = entry
+        self._reserved -= msg.size
+        return future.result()
+
+    def drop_before(self, old_msg_id):
+        """Discard prepared work for ids the loop has passed
+        (adopted/settled without a commit): frees depth + disk."""
+        for oid in [o for o in self._futures if o < old_msg_id]:
+            msg, future = self._futures.pop(oid)
+            self._reserved -= msg.size
+            self._discard_future(future)
+
+    def _discard_future(self, future):
+        if future.cancel():
+            return
+        if future.done():
+            if future.exception() is None:
+                self._discard(future.result())
+            return
+        # Still preparing: discard on completion (worker thread).
+        # The prepare call itself is wave-deadline capped in the
+        # adapter, so this cannot run unbounded past the budget.
+        def _later(fut):
+            if fut.exception() is None:
+                self._discard(fut.result())
+        future.add_done_callback(_later)
+
+    def _discard(self, prepared):
+        if prepared is None:
+            return
+        try:
+            self.transport.discard_prepared(prepared)
+        except Exception:
+            pass   # cleanup must never mask the wave outcome
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        futures = [f for _m, f in self._futures.values()]
+        self._futures.clear()
+        self._reserved = 0
+        for future in futures:
+            self._discard_future(future)
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 class Engine:
@@ -134,6 +308,29 @@ class Engine:
                  clock: Callable[[], float] = time.time):
         self.ledger, self.transport, self.cfg = ledger, transport, config
         self.sleeper, self.clock = sleeper, clock
+        self._pipeline = None
+        self._last_commit_at = None
+
+    def _pace_gate(self):
+        """Single ordered commit gate pacing: at least
+        cfg.send_pace_seconds (and the transport AIMD send pace,
+        which floods raise) between commit starts. No-op at pace 0
+        (prefetch off, status quo)."""
+        pace = self.cfg.send_pace_seconds
+        current = getattr(self.transport, "current_send_pace", None)
+        if callable(current):
+            try:
+                pace = max(pace, float(current() or 0.0))
+            except Exception:
+                pass
+        if pace <= 0:
+            return
+        now = self.clock()
+        if self._last_commit_at is not None:
+            wait = pace - (now - self._last_commit_at)
+            if wait > 0:
+                self.sleeper(wait)
+        self._last_commit_at = self.clock()
 
     # -- topic creation: intent + verify + conditional save -----------------
     def ensure_dest_topic(self, topic_root: int, title: str,
@@ -549,6 +746,30 @@ class Engine:
 
     def _process_topic_inner(self, claim: Claim, dest_topic_id: int,
                       messages: list) -> TopicResult:
+        """Pipeline lifecycle wrapper: every return path of the impl
+        (park, budget stop, alarm, exception) discards prepared
+        work and frees its disk before the wave ends."""
+        pipeline = None
+        if self.cfg.prefetch_depth > 0 and all(
+                callable(getattr(self.transport, name, None))
+                for name in ("prepare", "commit_prepared",
+                             "discard_prepared")):
+            pipeline = _PrefetchPipeline(
+                self.transport, dest_topic_id, self.cfg.prefetch_depth,
+                self.cfg.prefetch_disk_budget_bytes,
+                self.cfg.max_attempts,
+                self.cfg.placeholder_old_msg_ids)
+        previous, self._pipeline = self._pipeline, pipeline
+        try:
+            return self._process_topic_inner_impl(
+                claim, dest_topic_id, messages)
+        finally:
+            self._pipeline = previous
+            if pipeline is not None:
+                pipeline.close()
+
+    def _process_topic_inner_impl(self, claim: Claim, dest_topic_id: int,
+                      messages: list) -> TopicResult:
         """messages: full source list for the topic, any order; processed in
         old_msg_id order, head-of-line. Checkpoint resume = settled rows and
         cursor are read from ledger, pending intents reconciled first."""
@@ -585,16 +806,47 @@ class Engine:
         # Register the source sequence: from now the ledger itself
         # refuses any settle/cursor that jumps an unsettled earlier id.
         self.ledger.register_manifest(claim, messages, now=self.clock())
+        # ONE light read for the whole topic (see guard note below);
+        # loaded before the hole check so slot-recovery can tell a
+        # created dummy (status='slot' WITH dest id) from a real hole.
+        uploads_map = self.ledger.uploads_map(claim.topic_root)
+        slot_anchor_max = None
         if messages:
             # Caller handed us a slice with a hole: an unsettled manifest
             # id at/below the slice max that is NOT in the slice (earlier
             # slice, or gap inside the range). Sending the tail would
             # post it before the hole (wrong order + ledger HOL rollback
             # after the send). Park, send none.
+            # Slot-recovery exception (claim.slot_recovery, explicit
+            # append-wave opt-in validated in ledger.claim): a hole
+            # that is a CREATED placeholder dummy already occupies
+            # its dest position, so normal pending after the
+            # settled+slot prefix sends after it and dest order is
+            # preserved while the dummy awaits in-place edit by its
+            # author shard. slot_reserved (no dummy yet), a slot row
+            # without dest id, or any non-slot hole still parks.
+            # Slot rows themselves are never in the slice/send path.
             in_slice = {m.old_msg_id for m in messages}
             holes = [i for i in self.ledger.manifest_unsettled(
                      claim.topic_root, after=t["cursor"])
                      if i <= messages[-1].old_msg_id and i not in in_slice]
+            if holes and getattr(claim, "slot_recovery", False):
+                def _is_created_dummy(i):
+                    row = uploads_map.get(i) or {}
+                    return (row.get("status") == "slot"
+                            and isinstance(row.get("new_msg_id"), int)
+                            and row["new_msg_id"] > 0)
+                dummy_holes = [i for i in holes if _is_created_dummy(i)]
+                if len(dummy_holes) == len(holes):
+                    slot_anchor_max = max(
+                        uploads_map[i]["new_msg_id"] for i in dummy_holes)
+                    result.warnings.append(
+                        f"slot_recovery: sending after created dummies "
+                        f"{dummy_holes} (dest anchor "
+                        f"{slot_anchor_max}); slot rows stay unsettled "
+                        "for author in-place edit, cursor held at "
+                        "settled prefix")
+                    holes = []
             if holes:
                 result.parked_at = holes[0]
                 result.reason = (f"head-of-line: old_msg_id={holes[0]} still "
@@ -602,6 +854,18 @@ class Engine:
                                  "skip to later messages")
                 result.alarms.append(result.reason)
                 return result
+            slot_in_slice = [m.old_msg_id for m in messages
+                             if (uploads_map.get(m.old_msg_id) or {}).get(
+                                 "status") in ("slot", "slot_reserved")]
+            if slot_in_slice:
+                # Never create/send/edit a slot row from a normal
+                # wave, recovery or not: only its author shard may
+                # edit the dummy in place.
+                return self._park(
+                    claim, messages[0], result,
+                    f"slot row old_msg_id={slot_in_slice[0]} in normal "
+                    "slice; refusing to send slot rows in append wave",
+                    alarm=True)
         expected = Counter(m.fingerprint for m in messages)
         try:
             snapshot = self.transport.list_dest(dest_topic_id)
@@ -611,11 +875,29 @@ class Engine:
                                   f"dest snapshot failed ({type(e).__name__}: {e}); "
                                   "parked, no blind upload")
             raise
-        # ONE light read for the whole topic (was upload() per message
-        # + known_new_ids() full scan per verify): the claim holder is
-        # the only writer, so mirroring its own confirms into this map
-        # and guard.known_new_ids is exact, not a stale cache.
-        uploads_map = self.ledger.uploads_map(claim.topic_root)
+        # uploads_map (loaded above): the claim holder is the only
+        # writer, so mirroring its own confirms into this map and
+        # guard.known_new_ids is exact, not a stale cache.
+        if slot_anchor_max is not None:
+            # The bypass is only sound while the dummies actually
+            # occupy their dest positions. A deleted/moved dummy
+            # means edit-in-place is impossible and sending past it
+            # would misorder: park, send none.
+            snap_by_id = {d.new_msg_id: d for d in snapshot}
+            missing_anchor = [
+                i for i, row in uploads_map.items()
+                if row.get("status") == "slot"
+                and i <= messages[-1].old_msg_id
+                and (row.get("new_msg_id") not in snap_by_id
+                     or not snap_by_id[row["new_msg_id"]].fingerprint
+                     .startswith("placeholder:"))]
+            if missing_anchor:
+                return self._park(
+                    claim, messages[0], result,
+                    f"slot_recovery anchor missing in dest for "
+                    f"old_msg_id={sorted(missing_anchor)}; dummy "
+                    "deleted/moved, refusing to send past it",
+                    alarm=True)
         guard = DestGuard(expected, snapshot,
                           {r["new_msg_id"] for r in uploads_map.values()
                            if r["new_msg_id"] is not None},
@@ -688,6 +970,13 @@ class Engine:
             if _unsettled:
                 wave_started += 1
                 wave_bytes += _unit_bytes
+            if self._pipeline is not None:
+                # Prepare next singles while this unit commits.
+                # Scheduling is after the budget checks above, so a
+                # budget stop never starts a prepare it then drops.
+                self._pipeline.drop_before(msg.old_msg_id)
+                self._pipeline.schedule_ahead(
+                    messages, _album_end - 1, uploads_map)
             # Album: consecutive same grouped_id = one intent set, one send.
             if msg.grouped_id is not None:
                 j = i
@@ -817,10 +1106,27 @@ class Engine:
             if breaker:
                 return self._park(claim, msg, result, breaker, alarm=True)
 
+            # Intent is already ledgered above; only now take the
+            # prefetched handle (prepare itself was pre-commit).
+            # A prepare flood goes through _send_one's flood policy;
+            # any other prepare failure falls back to normal send
+            # (which re-derives the real error and parks as today,
+            # attempt counted there, never by the prepare).
+            prepared, prepare_flood = None, None
+            if self._pipeline is not None:
+                try:
+                    prepared = self._pipeline.take(msg)
+                except FloodWaitError as e:
+                    prepare_flood = e
+                except Exception as e:
+                    result.warnings.append(
+                        f"prefetch failed old_msg_id={msg.old_msg_id} "
+                        f"({type(e).__name__}: {e}); normal send fallback")
             try:
                 new_id, status, placeholder = self._send_one(
                     claim, dest_topic_id, msg, guard.known_new_ids,
-                    topic_row=t_now)
+                    topic_row=t_now, prepared=prepared,
+                    prepare_flood=prepare_flood)
             except LeaseLost:
                 raise
             except LoopAlarm as e:
@@ -837,6 +1143,17 @@ class Engine:
                 return self._park(
                     claim, msg, result,
                     f"malformed new_msg_id {new_id!r} from transport; park",
+                    alarm=True)
+            if slot_anchor_max is not None and new_id <= slot_anchor_max:
+                # Telegram ids increase, so a recovery send must land
+                # after every dummy anchor; anything else means the
+                # copy is not where order requires it. Park
+                # sent-unverified for repair, never ledger done.
+                self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                return self._park(
+                    claim, msg, result,
+                    f"slot_recovery order violated: new_msg_id={new_id} "
+                    f"<= dummy anchor {slot_anchor_max}; park",
                     alarm=True)
             bad = self._post_send_check(dest_topic_id, msg, new_id, placeholder)
             if bad:
@@ -963,6 +1280,7 @@ class Engine:
         while True:
             self._heartbeat_or_stop(claim)
             try:
+                self._pace_gate()
                 ids = self.transport.send_album(dest_topic_id, pending, captions)
                 break
             except FloodWaitError as e:
@@ -1074,7 +1392,15 @@ class Engine:
         return False
 
     def _send_one(self, claim, dest_topic_id, msg, known_new_ids=(),
-                  topic_row=None):
+                  topic_row=None, prepared=None, prepare_flood=None):
+        # prepared: prefetched handle (download+parts done, NO
+        # message yet). Commit below is the only send; intent was
+        # ledgered by the caller before this call. A commit flood
+        # keeps the handle for the retry (server rejected, parts
+        # unconsumed); ambiguous/definite consumes/discards it and
+        # any retry is the normal send path after verify. Handle
+        # expiry (definite, pre-commit) reprepares exactly once.
+        reprepared = False
         caption = msg.caption_with_marker(self.cfg.marker_enabled)
         oversize = msg.size > UPLOAD_CEILING_BYTES
         # Service events / source placeholders cannot be recreated as
@@ -1095,12 +1421,20 @@ class Engine:
             self._heartbeat_or_stop(claim, topic_row=topic_row)
             topic_row = None  # retries re-read the lease
             try:
+                if prepare_flood is not None:
+                    # Prefetch leg flooded (getfile/savepart): same
+                    # policy as a send flood -- sleep, no attempt
+                    # consumed -- then normal send (prepare again
+                    # inside send; parts are idempotent/orphaned).
+                    flood, prepare_flood = prepare_flood, None
+                    raise flood
                 if oversize or placeholder_only or forced_placeholder:
                     # Bot copy has no 2GB ceiling: try it before placeholder
                     # (not for service events -- bot cannot recreate those).
                     if self.cfg.bot_fallback and not placeholder_only \
                             and not forced_placeholder:
                         try:
+                            self._pace_gate()
                             return self.transport.bot_copy(dest_topic_id, msg, caption), "done", False
                         except DefiniteSendError:
                             pass
@@ -1119,6 +1453,7 @@ class Engine:
                         suffix = " " + msg.marker
                         text = text[:4096 - len(suffix)].rstrip() + suffix
                     try:
+                        self._pace_gate()
                         return self.transport.send_placeholder(dest_topic_id, msg, text), "dead", True
                     except AmbiguousSendError:
                         # Placeholder may exist: verify by marker, never post
@@ -1130,6 +1465,31 @@ class Engine:
                         if found is not None:
                             return found.new_msg_id, "dead", True
                         raise DefiniteSendError("placeholder ambiguous, unverified; park")
+                self._pace_gate()
+                if prepared is not None:
+                    try:
+                        return (self.transport.commit_prepared(
+                            dest_topic_id, msg, caption, prepared),
+                            "done", False)
+                    except PreparedHandleExpiredError:
+                        # Definite pre-commit: no message exists.
+                        # Discard + reprepare ONCE, commit that;
+                        # a second expiry falls to definite/bot
+                        # handling below (never a reprepare loop).
+                        if reprepared:
+                            raise
+                        reprepared = True
+                        try:
+                            self.transport.discard_prepared(prepared)
+                        except Exception:
+                            pass
+                        prepared = None
+                        prepared = self.transport.prepare(
+                            dest_topic_id, msg)
+                        self._pace_gate()
+                        return (self.transport.commit_prepared(
+                            dest_topic_id, msg, caption, prepared),
+                            "done", False)
                 return self.transport.send(dest_topic_id, msg, caption), "done", False
             except FloodWaitError as e:
                 # FloodWait is not a failure: no attempt consumed, no cursor
@@ -1155,6 +1515,7 @@ class Engine:
                 continue
             except AmbiguousSendError:
                 attempts += 1
+                prepared = None  # may have committed; handle spent
                 self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
                 try:
                     found = self._verify(dest_topic_id, msg,
@@ -1168,9 +1529,12 @@ class Engine:
                 continue
             except DefiniteSendError as e:
                 attempts += 1
+                prepared = None  # adapter discarded it; retry is
+                # the normal send path, never the same handle
                 self.ledger.note_attempt(claim, msg, now=self.clock())
                 if self.cfg.bot_fallback and not oversize and not placeholder_only:
                     try:
+                        self._pace_gate()
                         new_id = self.transport.bot_copy(dest_topic_id, msg, caption)
                     except DefiniteSendError as bot_exc:
                         # Both routes definite-failed: consume the attempt

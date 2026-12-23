@@ -270,7 +270,16 @@ class Ledger:
 
     # -- claim / lease / fencing ------------------------------------------
     def claim(self, topic_root, worker_id, lease_seconds, budget_seconds,
-              now=None) -> Optional[Claim]:
+              now=None, slot_recovery=False) -> Optional[Claim]:
+        """slot_recovery=True is the explicit append-wave bypass
+        (gate GORI_SLOT_RECOVERY_BYPASS, default 0 until audit):
+        claim succeeds past CREATED dummies only when
+        slots.slot_recovery_refusal validates the settled+slot
+        prefix shape; the returned Claim carries the flag so engine
+        + bulk_apply allow exactly those dummy holes. Any other
+        slot shape returns None exactly like a normal claim."""
+        if not isinstance(slot_recovery, bool):
+            raise ValueError("slot_recovery must be bool")
         _pos_int("topic_root", topic_root)
         if not isinstance(worker_id, str) or not worker_id:
             raise ValueError("worker_id must be a non-empty str")
@@ -287,11 +296,53 @@ class Ledger:
         t = self.topic(topic_root)
         if not t or not t["closed"] or not t["allowed"]:
             return None  # closed topics only; General/open/blah never claimable
-        if self.db.execute(
-                "SELECT 1 FROM uploads WHERE topic_root=? "
-                "AND status IN ('slot','slot_reserved') LIMIT 1",
-                (topic_root,)).fetchone():
-            return None  # slot batch active: normal wave must not race it
+        slot_rows = [dict(r) for r in self.db.execute(
+            "SELECT old_msg_id, status, new_msg_id FROM uploads "
+            "WHERE topic_root=? AND status IN ('slot','slot_reserved') "
+            "ORDER BY old_msg_id", (topic_root,))]
+        recovery = False
+        if slot_rows:
+            if not slot_recovery:
+                return None  # slot batch active: normal wave must
+                # not race it (status quo)
+            from .slots import slot_recovery_refusal
+            last_slot = max(r["old_msg_id"] for r in slot_rows)
+            prefix_holes = [r[0] for r in self.db.execute(
+                "SELECT m.old_msg_id FROM source_manifest m "
+                "LEFT JOIN uploads u ON u.topic_root=m.topic_root "
+                "AND u.old_msg_id=m.old_msg_id "
+                "WHERE m.topic_root=? AND m.old_msg_id<=? "
+                "AND (u.status IS NULL OR u.status NOT IN "
+                "('done','dead','skipped')) "
+                "AND NOT (u.status='slot' AND u.new_msg_id>0) "
+                "ORDER BY m.old_msg_id LIMIT 6",
+                (topic_root, last_slot))]
+            # Uploads-side prefix holes too (manifest may lag):
+            # a normal pending row at/below the last dummy is a hole
+            # even if the manifest never registered it.
+            prefix_holes += [r[0] for r in self.db.execute(
+                "SELECT old_msg_id FROM uploads WHERE topic_root=? "
+                "AND old_msg_id<=? AND status IN ('intent',"
+                "'sent_unverified','parked','pending','failed') "
+                "ORDER BY old_msg_id LIMIT 6",
+                (topic_root, last_slot))]
+            pending = self.db.execute(
+                "SELECT MIN(old_msg_id) FROM uploads WHERE "
+                "topic_root=? AND status IN ('intent',"
+                "'sent_unverified','parked','pending','failed')",
+                (topic_root,)).fetchone()[0]
+            live_lease = bool(self.db.execute(
+                "SELECT 1 FROM slot_claims sc JOIN slot_batches sb "
+                "ON sb.batch_id=sc.batch_id WHERE sb.topic_root=? "
+                "AND sc.worker_id IS NOT NULL "
+                "AND sc.lease_expires_at>? LIMIT 1",
+                (topic_root, now)).fetchone())
+            refusal = slot_recovery_refusal(
+                slot_rows, t["cursor"], sorted(set(prefix_holes)),
+                pending, live_lease)
+            if refusal:
+                return None
+            recovery = True
         if t["status"] == "quarantined":
             return None
         cur = self.db.execute(
@@ -304,7 +355,8 @@ class Ledger:
         if cur.rowcount != 1:
             return None
         t = self.topic(topic_root)
-        return Claim(topic_root, worker_id, t["fencing_token"], t["lease_expires_at"])
+        return Claim(topic_root, worker_id, t["fencing_token"],
+                     t["lease_expires_at"], slot_recovery=recovery)
 
     def heartbeat(self, claim: Claim, lease_seconds, now=None) -> bool:
         """Renew only if still owner AND lease not yet expired. An expired
@@ -958,6 +1010,11 @@ class Ledger:
                             f"topic={r[0]} old_msg_id={r[1]}")
                 for it in items:
                     row = by_old.get(it["msg"].old_msg_id)
+                    if row and row[2] in ("slot", "slot_reserved"):
+                        raise HeadOfLineError(
+                            f"old_msg_id={it['msg'].old_msg_id} is a "
+                            "slot row; normal settle refused (author "
+                            "shard edits the dummy in place)")
                     if row and row[0] not in ("", it["msg"].fingerprint):
                         raise HeadOfLineError(
                             f"bulk conflict old_msg_id={it['msg'].old_msg_id}: "
@@ -1030,8 +1087,9 @@ class Ledger:
                 # range is ~empty. Legacy checkpoint DBs whose cursor
                 # jumped a hole must run repair_cursor_prefix() once
                 # before resume (docs/OPTIMIZATION.md).
-                holes = [r[0] for r in self.db.execute(
-                    """SELECT m.old_msg_id FROM source_manifest m
+                hole_rows = [(r[0], r[1], r[2]) for r in self.db.execute(
+                    """SELECT m.old_msg_id, u.status, u.new_msg_id
+                       FROM source_manifest m
                        LEFT JOIN uploads u ON u.topic_root=m.topic_root
                          AND u.old_msg_id=m.old_msg_id
                        WHERE m.topic_root=? AND m.old_msg_id>? AND m.old_msg_id<?
@@ -1039,15 +1097,27 @@ class Ledger:
                               OR u.status NOT IN ('done','dead','skipped'))
                        ORDER BY m.old_msg_id LIMIT 21""",
                     (claim.topic_root, t["cursor"], furthest))]
-                if holes:
+                holes = [r[0] for r in hole_rows]
+                # Slot-recovery: holes that are ALL created dummies
+                # (status='slot' WITH dest id) may be settled past;
+                # cursor still pins to the settled prefix below.
+                dummy_holes = bool(holes) and getattr(
+                    claim, "slot_recovery", False) and all(
+                        status == "slot" and isinstance(nid, int)
+                        and nid > 0
+                        for _oid, status, nid in hole_rows)
+                if holes and not dummy_holes:
                     shown = holes[:20] + (["..."] if len(holes) > 20 else [])
                     raise HeadOfLineError(
                         f"head-of-line: cannot settle up to {furthest} "
                         f"while manifest {shown} unsettled; park, do not skip")
-                # No holes and `furthest` itself is settled, so the head
-                # is strictly past it; cursor = settled prefix = manifest
-                # predecessor of the head (or manifest max if complete).
-                head = self.first_unsettled(claim.topic_root, after=furthest)
+                # Cursor = settled manifest prefix. With dummy holes
+                # the first unsettled is the dummy itself, so the
+                # prefix (and cursor) stays before it -- never jumps
+                # a slot row. Without holes, head is past `furthest`.
+                head = self.first_unsettled(
+                    claim.topic_root,
+                    after=t["cursor"] if dummy_holes else furthest)
                 if head is None:
                     prefix = self.db.execute(
                         "SELECT COALESCE(MAX(old_msg_id),0) FROM source_manifest "

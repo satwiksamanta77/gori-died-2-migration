@@ -32,18 +32,40 @@ Safety rules baked in (see PRE-ENABLE report blockers + MTProto lesson):
     a missing-env error names the missing variables, never values.
 
 Parallel transfer (opt-in, default OFF; GORI_PARALLEL_CONNECTIONS=1..8,
-GORI_PARALLEL_MIN_MB, GORI_RAW_SEND=1): FastTelethon-style 512KB parts
-over N pooled MTProto connections (parallel_transfer.py) for download
-and for upload-parts, because sequential Telethon parts (128-256KB,
-one connection) cap a leg near 1MB/s at wave RTTs. Parallel phases are
-pre-commit only: download writes a local file, upload returns an
-InputFileBig handle committed through the SAME send_file path (same
+GORI_PARALLEL_MIN_MB, GORI_RAW_SEND=1): FastTelethon-style parts over
+N pooled MTProto connections (parallel_transfer.py), because
+sequential Telethon parts (128-256KB, one connection) cap a leg near
+1MB/s at wave RTTs. Chunk sizes differ by direction (official
+core.telegram.org/api/files): download getFile precise=True chunks
+are 1MiB (limit<=1048576; LIMIT_INVALID retries once at 512KiB
+parallel), upload Save(Big)FilePart parts stay 512KiB
+(524288 % part_size == 0). Parallel phases are pre-commit only:
+download writes a local file, upload returns an InputFileBig handle
+committed through the SAME send_file path (same
 caption/reply_to/attributes/thumb semantics), so order, ledger intent,
 verify/adopt and marker dedupe are unchanged. Any parallel failure
 before commit falls back to the sequential path for that file (flood
 and file-reference expiry never fall back: engine sleep / refresh
 owns them); 3 consecutive parallel failures disable parallel for the
-process. GORI_RAW_SEND=1 additionally commits a single file via raw
+process.
+
+Prefetch pipeline (opt-in, GORI_PREFETCH_DEPTH, default 0; append
+workflow sets 2): prepare() = download + upload-parts only (no
+message), commit_prepared() = the single ordered SendMedia gate,
+discard_prepared() = cleanup. Engine prepares up to depth next
+singles in one worker (DL conn4 / UL conn4 inside each prepare)
+while the current file commits, paced >=3.2s between commits,
+6GiB prepared-disk budget; intent is still ledgered before commit,
+ambiguous commit still verify/adopts, expired handle reprepares
+once. AIMD flood controller (gori_fixed/flood_control.py) buckets
+getfile/savepart/send/edit/search: concurrency halves / pace
+doubles on flood, additive flood-free recovery;
+flood_sleep_threshold=0 retained (engine owns flood sleep).
+Per-file JSON timing lines (event=file_timing: dl/ul/send/edit
+seconds + MB/s, bytes, flood count/seconds by bucket, AIMD state)
+and search phase_timing lines go to stdout (ids/numbers only).
+cryptg==0.6.1 pinned; GORI_REQUIRE_CRYPTG=1 fails closed if the
+Rust AES backend is missing instead of silently running pyaes. GORI_RAW_SEND=1 additionally commits a single file via raw
 messages.SendMediaRequest carrying the deterministic random_id
 (send_file silently drops random_id); construction/thumb failures
 fall back pre-commit, dispatch failures map exactly like send_file
@@ -69,6 +91,8 @@ Known gaps needing live Telethon proof (do not call this done without it):
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -81,12 +105,15 @@ import time
 import urllib.error
 import urllib.request
 
+from gori_fixed.flood_control import FloodController
 from gori_fixed.guarantees import classify_message
 from gori_fixed.models import (AmbiguousSendError, DefiniteSendError,
-                               DestMessage, FloodWaitError, SourceMessage,
+                               DestMessage, FloodWaitError,
+                               PreparedHandleExpiredError, SourceMessage,
                                fingerprint_for, sanitize_file_name)
 
 __all__ = ["TelethonTransport", "MissingEnvError", "force_dc_port",
+           "crypto_backend", "PreparedFile",
            "session_hash", "fingerprint_profile",
            "force_dc_port_80",
            "extract_message_fields", "message_to_source", "message_to_dest",
@@ -310,7 +337,13 @@ def _map_send_error(exc, phase="send"):
             or any(code in text for code in (
                 "messageauthorrequired", "messageedittimeexpired",
                 "messagenotmodified", "mediacaptiontoolong",
-                "chatwriteforbidden", "messageidinvalid")):
+                "chatwriteforbidden", "messageidinvalid",
+                # Uploaded-parts rejections: server refused the
+                # InputFile(Big) itself, provably no message.
+                # commit_prepared converts these to handle-expired
+                # (reprepare once); send() definite -> bot/park.
+                "filepartinvalid", "filepartmissing",
+                "fileparttoobig", "filepartsinvalid")):
         return DefiniteSendError(str(exc)[:300] or name,
                                  meta=_definite_meta(exc, phase))
     # Timeout / connection / unknown after send started: may have
@@ -583,6 +616,45 @@ def _topic_id_of(msg, fallback=None):
     return fallback
 
 
+def crypto_backend() -> str:
+    """Telethon MTProto crypto backend actually importable here.
+
+    Telethon's AES-IGE uses cryptg (Rust) when installed and falls
+    back to pure-Python pyaes otherwise -- same protocol, far slower
+    per part at 512KiB/1MiB chunk rates. requirements.txt pins
+    cryptg==0.6.1 (py>=3.11; workflows run 3.12); the append/slots
+    workflows assert the import and GORI_REQUIRE_CRYPTG=1 makes
+    from_env/connect fail closed if it is missing, so a wave never
+    silently runs the slow backend. Returns "cryptg" or
+    "pyaes-fallback-or-none" (never raises)."""
+    try:
+        import cryptg  # noqa: F401
+    except Exception:
+        return "pyaes-fallback-or-none"
+    return "cryptg"
+
+
+@dataclasses.dataclass
+class PreparedFile:
+    """Prefetched file: local download + uploaded parts handle.
+
+    NO message exists for this yet. ``handle`` is the InputFile(Big)
+    from parallel Save(Big)FilePart upload, or None for small/
+    sequential files (commit then uploads from ``path`` inside
+    send_file). Opaque to the engine; commit_prepared validates the
+    (dest, topic, old_msg_id, size) key and age before dispatch."""
+    dest_topic_id: int
+    topic_root: int
+    old_msg_id: int
+    size: int
+    directory: str
+    path: str
+    thumb: object = None
+    handle: object = None
+    created_at: float = 0.0      # time.monotonic at prepare end
+    discarded: bool = False
+
+
 # ----------------------------------------------------------------- transport
 class TelethonTransport:
     """Sync engine.Transport over an async Telethon-like client.
@@ -599,7 +671,11 @@ class TelethonTransport:
                  disk_reserve_bytes=512 * 1024 * 1024,
                  parallel_connections=0,
                  parallel_min_bytes=8 * 1024 * 1024,
-                 raw_send=False, parallel_transferrer=None):
+                 raw_send=False, parallel_transferrer=None,
+                 prefetch_disk_budget_bytes=6 * 1024 ** 3,
+                 prepared_ttl_seconds=900.0,
+                 stats_sink=None, flood_controller=None,
+                 require_cryptg=False, send_pace_enabled=False):
         self.client = client
         self.bot_client = bot_client
         self.source_chat_id = (normalize_chat_id(source_chat_id)
@@ -648,6 +724,25 @@ class TelethonTransport:
         # + re-upload storm. Bounded to ONE file; evicted on any
         # other edit, on success, and on definite/ambiguous outcome.
         self._edit_prepared = None
+        # --- Gemini speed rollout: AIMD + instrumentation + prefetch
+        if int(prefetch_disk_budget_bytes) <= 0:
+            raise ValueError("prefetch_disk_budget_bytes must be > 0")
+        self.prefetch_disk_budget_bytes = int(prefetch_disk_budget_bytes)
+        self.prepared_ttl_seconds = float(prepared_ttl_seconds)
+        # JSON timing lines: ids/numbers/outcome only, never caption
+        # or filename, so the default print is public-log safe.
+        self._stats_sink = stats_sink
+        self.flood_controller = flood_controller or FloodController(
+            max_connections=self.parallel_connections or 4)
+        self._pace_enabled = bool(send_pace_enabled)
+        self.require_cryptg = bool(require_cryptg)
+        self.crypto_backend_name = crypto_backend()
+        self._crypto_logged = False
+        self._stats = {}            # (topic,old) -> timing entry
+        self._stats_lock = threading.Lock()
+        self._prepared_live = {}   # id(PreparedFile) -> PreparedFile
+        self._prepared_reserved = 0  # bytes held by live prepared
+        self._prepared_lock = threading.Lock()
 
     # ------------------------------------------------------------ env factory
     @classmethod
@@ -739,6 +834,46 @@ class TelethonTransport:
             kwargs["parallel_min_bytes"] = int(min_mb * 1024 * 1024)
         kwargs.setdefault("raw_send",
                           (env.get("GORI_RAW_SEND") or "").strip() == "1")
+        # cryptg gate: append/slots workflows set GORI_REQUIRE_CRYPTG=1
+        # (and assert the import in the install step). Fail BEFORE
+        # connect rather than silently running pyaes-slow parts.
+        kwargs.setdefault(
+            "require_cryptg",
+            (env.get("GORI_REQUIRE_CRYPTG") or "").strip() == "1")
+        if kwargs["require_cryptg"] and crypto_backend() != "cryptg":
+            raise RuntimeError(
+                "GORI_REQUIRE_CRYPTG=1 but cryptg is not importable "
+                f"(backend={crypto_backend()}); refusing to run the "
+                "slow pyaes backend -- install pinned cryptg==0.6.1")
+        # Prefetch pipeline opt-in (engine side: GORI_PREFETCH_DEPTH,
+        # default 0). Here it only enables AIMD send pacing and the
+        # prepared-disk budget; invalid values refuse naming the var.
+        raw_depth = (env.get("GORI_PREFETCH_DEPTH") or "0").strip()
+        try:
+            depth = int(raw_depth)
+        except ValueError:
+            raise ValueError(
+                "environment variable GORI_PREFETCH_DEPTH must be "
+                "an integer 0..4") from None
+        if not 0 <= depth <= 4:
+            raise ValueError(
+                "environment variable GORI_PREFETCH_DEPTH must be "
+                "an integer 0..4")
+        kwargs.setdefault("send_pace_enabled", depth > 0)
+        if "prefetch_disk_budget_bytes" not in kwargs and env.get(
+                "GORI_PREFETCH_DISK_GB"):
+            try:
+                disk_gb = float(env["GORI_PREFETCH_DISK_GB"])
+            except ValueError:
+                raise ValueError(
+                    "environment variable GORI_PREFETCH_DISK_GB must "
+                    "be a positive number") from None
+            if disk_gb <= 0:
+                raise ValueError(
+                    "environment variable GORI_PREFETCH_DISK_GB must "
+                    "be a positive number")
+            kwargs["prefetch_disk_budget_bytes"] = int(
+                disk_gb * 1024 ** 3)
         transport = cls(client=client, bot_client=bot_client,
                         source_chat_id=source_chat_id,
                         dest_chat_id=dest_chat_id, **kwargs)
@@ -894,6 +1029,22 @@ class TelethonTransport:
                 except Exception:
                     pass  # unknown author != wrong author; verify
                     # still gates on fingerprint/marker/size
+        self.crypto_backend_name = crypto_backend()
+        if self.require_cryptg and self.crypto_backend_name != "cryptg":
+            raise DefiniteSendError(
+                "cryptg required but backend is "
+                f"{self.crypto_backend_name}; refusing to copy on "
+                "the slow pyaes backend",
+                meta={"phase": "connect", "crypto_backend":
+                      self.crypto_backend_name})
+        if not self._crypto_logged:
+            self._crypto_logged = True
+            self._emit({"event": "crypto_backend",
+                        "backend": self.crypto_backend_name,
+                        "cryptg_required": self.require_cryptg,
+                        "parallel_connections":
+                            self.parallel_connections,
+                        "flood_sleep_threshold": 0})
         self._connected = True
         return self
 
@@ -929,7 +1080,144 @@ class TelethonTransport:
         if self._parallel_failures[phase] >= 3:
             self._parallel_disabled = True
 
+    # ------------------------------------------- instrumentation / AIMD
+    def _emit(self, record):
+        """One JSON log line. Records carry ids/numbers/outcome only
+        (no caption/filename/secret), safe for public Actions logs."""
+        sink = self._stats_sink
+        if sink is not None:
+            sink(record)
+        else:
+            print(json.dumps(record, sort_keys=True), flush=True)
+
+    def current_send_pace(self):
+        """AIMD send pace for the engine commit gate. 0 unless the
+        prefetch pipeline is in use, so sequential waves keep the
+        status-quo unpaced behaviour."""
+        if not self._pace_enabled:
+            return 0.0
+        return self.flood_controller.pace("send")
+
+    def _apply_aimd_cap(self, bucket):
+        """Size the next parallel leg by its bucket cap (halved on
+        flood, additive recovery). Bounded by construction to
+        1..parallel_connections (or 4 with an injected transferrer)."""
+        try:
+            self._get_transferrer().max_connections = \
+                self.flood_controller.cap(bucket)
+        except Exception:
+            pass
+
+    def _stats_entry(self, msg):
+        key = (msg.topic_root, msg.old_msg_id)
+        with self._stats_lock:
+            entry = self._stats.get(key)
+            if entry is None:
+                entry = {"topic_root": msg.topic_root,
+                         "old_msg_id": msg.old_msg_id,
+                         "bytes": int(msg.size or 0),
+                         "phases": {}, "floods": {}}
+                self._stats[key] = entry
+            elif msg.size:
+                entry["bytes"] = int(msg.size)
+            return entry
+
+    def _record_phase(self, bucket, phase, msg, seconds, exc=None,
+                      success=True):
+        """Accumulate one leg into the per-file entry + AIMD bucket.
+        Flood-shaped exceptions count as bucket floods (never as
+        success); definite non-flood failures count as neither."""
+        flood = None
+        if exc is not None:
+            flood = (exc.seconds if isinstance(exc, FloodWaitError)
+                     else _flood_seconds(exc))
+        if flood is not None:
+            self.flood_controller.on_flood(bucket, flood)
+        elif exc is None and success:
+            self.flood_controller.on_success(bucket)
+        if msg is None:
+            return
+        entry = self._stats_entry(msg)
+        with self._stats_lock:
+            ph = entry["phases"].setdefault(
+                phase, {"seconds": 0.0, "attempts": 0})
+            ph["seconds"] += max(0.0, float(seconds))
+            ph["attempts"] += 1
+            if flood is not None:
+                fl = entry["floods"].setdefault(
+                    bucket, {"count": 0, "seconds": 0.0})
+                fl["count"] += 1
+                fl["seconds"] += float(flood)
+
+    @contextlib.contextmanager
+    def _timed(self, bucket, phase, msg):
+        start = time.monotonic()
+        try:
+            yield
+        except BaseException as exc:
+            self._record_phase(bucket, phase, msg,
+                               time.monotonic() - start, exc=exc)
+            raise
+        self._record_phase(bucket, phase, msg,
+                           time.monotonic() - start)
+
+    def _finalize_timing(self, msg, outcome):
+        """Emit + drop the per-file entry (once). Flood retries keep
+        the entry open so dl/ul/send + flood buckets land on ONE
+        line; close() flushes anything still open as incomplete."""
+        if msg is None:
+            return
+        key = (msg.topic_root, msg.old_msg_id)
+        with self._stats_lock:
+            entry = self._stats.pop(key, None)
+        if entry is None:
+            return
+        record = {"event": "file_timing", "outcome": outcome,
+                  "topic_root": entry["topic_root"],
+                  "old_msg_id": entry["old_msg_id"],
+                  "bytes": entry["bytes"]}
+        for phase in ("dl", "ul", "send", "edit"):
+            ph = entry["phases"].get(phase)
+            if ph is None:
+                record[f"{phase}_s"] = None
+                record[f"{phase}_mb_s"] = None
+                continue
+            secs = round(ph["seconds"], 3)
+            record[f"{phase}_s"] = secs
+            record[f"{phase}_attempts"] = ph["attempts"]
+            record[f"{phase}_mb_s"] = (
+                round(entry["bytes"] / 1_000_000 / ph["seconds"], 3)
+                if ph["seconds"] > 0 and entry["bytes"] else None)
+        for bucket in ("getfile", "savepart", "send", "edit", "search"):
+            fl = entry["floods"].get(bucket)
+            record[f"flood_{bucket}_count"] = fl["count"] if fl else 0
+            record[f"flood_{bucket}_seconds"] = (
+                round(fl["seconds"], 3) if fl else 0.0)
+        record["aimd"] = self.flood_controller.snapshot()
+        self._emit(record)
+
+    def _finalize_on_error(self, msg, exc):
+        """Flood keeps the timing entry open (engine retries the
+        same file; one line with all legs+floods). Any other
+        outcome finalizes now."""
+        flood = (exc.seconds if isinstance(exc, FloodWaitError)
+                 else _flood_seconds(exc))
+        if flood is None:
+            self._finalize_timing(msg, f"error:{type(exc).__name__}")
+
+    def _flush_timing(self):
+        with self._stats_lock:
+            keys = list(self._stats)
+        for topic_root, old_msg_id in keys:
+            self._finalize_timing(
+                dataclasses.replace(
+                    SourceMessage(topic_root=topic_root,
+                                  old_msg_id=old_msg_id)),
+                "incomplete")
+
     def close(self):
+        self._discard_all_prepared()
+        self._flush_timing()
         self._drop_edit_prepared()
         if self._transferrer is not None and self._loop is not None:
             try:
@@ -1119,6 +1407,34 @@ class TelethonTransport:
         return out
 
     def search_dest(self, dest_topic_id, fingerprint="", marker_prefix=""):
+        """Timed wrapper: search/history reads are their own flood
+        bucket (verify path). Standalone JSON line; per-file lines
+        carry the file's own dl/ul/send/edit floods."""
+        start = time.monotonic()
+        try:
+            hits = self._search_dest_impl(
+                dest_topic_id, fingerprint=fingerprint,
+                marker_prefix=marker_prefix)
+        except BaseException as exc:
+            flood = (exc.seconds if isinstance(exc, FloodWaitError)
+                     else _flood_seconds(exc))
+            if flood is not None:
+                self.flood_controller.on_flood("search", flood)
+            self._emit({"event": "phase_timing", "bucket": "search",
+                        "dest_topic_id": dest_topic_id,
+                        "seconds": round(time.monotonic() - start, 3),
+                        "flood_seconds": flood,
+                        "outcome": f"error:{type(exc).__name__}"})
+            raise
+        self.flood_controller.on_success("search")
+        self._emit({"event": "phase_timing", "bucket": "search",
+                    "dest_topic_id": dest_topic_id,
+                    "seconds": round(time.monotonic() - start, 3),
+                    "hits": len(hits), "outcome": "ok"})
+        return hits
+
+    def _search_dest_impl(self, dest_topic_id, fingerprint="",
+                          marker_prefix=""):
         """Verify search. Marker text search first (server-side when the
         client supports it), exact marker-prefix filter after; an empty
         or unsupported server search falls back to a full topic list so
@@ -1229,6 +1545,7 @@ class TelethonTransport:
                 # their existing policy (engine sleep / refresh-retry
                 # below) instead of hammering the sequential path.
                 parallel_tried = True
+                self._apply_aimd_cap("getfile")
                 try:
                     self._call(self._get_transferrer().download,
                                raw, msg.size, path, phase="download")
@@ -1361,11 +1678,16 @@ class TelethonTransport:
         if not self._parallel_eligible(msg.size):
             return None
         force_dc_port(self._require_client(), self.dc_port)
+        self._apply_aimd_cap("savepart")
+        _ul_start = time.monotonic()
         try:
             handle = self._call(self._get_transferrer().upload,
                                 path, msg.size, os.path.basename(path),
                                 phase="download")
         except Exception as exc:
+            self._record_phase("savepart", "ul", msg,
+                               time.monotonic() - _ul_start, exc=exc,
+                               success=False)
             flood = _flood_seconds(exc)
             if flood is not None:
                 raise FloodWaitError(flood) from None
@@ -1377,6 +1699,8 @@ class TelethonTransport:
                           "error_type": type(exc).__name__}) from None
             self._note_parallel_failure(exc, "upload")
             return None
+        self._record_phase("savepart", "ul", msg,
+                           time.monotonic() - _ul_start)
         self._note_parallel_ok("upload")
         return handle
 
@@ -1519,7 +1843,15 @@ class TelethonTransport:
         engine post-send-verifies topic and size."""
         self._check_dest_allowed(dest_topic_id)
         if msg.kind == "text" or msg.media_kind == "text":
-            return self._send_text_once(dest_topic_id, caption, msg)
+            try:
+                with self._timed("send", "send", msg):
+                    new_id = self._send_text_once(
+                        dest_topic_id, caption, msg)
+            except BaseException as exc:
+                self._finalize_on_error(msg, exc)
+                raise
+            self._finalize_timing(msg, "sent")
+            return new_id
         if msg.kind == "missing" or msg.media_kind in (
                 "unknown", "missing", "service", "placeholder"):
             raise DefiniteSendError(
@@ -1531,19 +1863,30 @@ class TelethonTransport:
             raise DefiniteSendError(
                 "poll requires bot copy", meta={"phase": "classify",
                                                 "media_kind": "poll"})
-        with tempfile.TemporaryDirectory(prefix="gori-send-") as directory:
-            self._check_disk(directory, msg.size)
-            path = self._download_one(msg, directory)
-            thumb = self._thumb_for(msg, directory)
-            handle = self._parallel_upload_or_none(msg, path)
-            ids = self._send_file_once(
-                dest_topic_id, handle if handle is not None else path,
-                caption, [msg],
-                self._attributes_for(msg), thumb=thumb)
+        try:
+            with tempfile.TemporaryDirectory(
+                    prefix="gori-send-") as directory:
+                self._check_disk(directory, msg.size)
+                with self._timed("getfile", "dl", msg):
+                    path = self._download_one(msg, directory)
+                thumb = self._thumb_for(msg, directory)
+                handle = self._parallel_upload_or_none(msg, path)
+                with self._timed("send", "send", msg):
+                    ids = self._send_file_once(
+                        dest_topic_id,
+                        handle if handle is not None else path,
+                        caption, [msg],
+                        self._attributes_for(msg), thumb=thumb)
+        except BaseException as exc:
+            self._finalize_on_error(msg, exc)
+            raise
         # Temp dir (download + thumb) is always cleaned up above.
         if not ids:
-            raise AmbiguousSendError(
+            exc = AmbiguousSendError(
                 "send returned no message id; verify before any retry")
+            self._finalize_on_error(msg, exc)
+            raise exc
+        self._finalize_timing(msg, "sent")
         return ids[0]
 
     def send_album(self, dest_topic_id, msgs, captions) -> list:
@@ -1553,6 +1896,14 @@ class TelethonTransport:
         msgs, captions = list(msgs), list(captions)
         if not msgs:
             return []
+        try:
+            return self._send_album_timed(dest_topic_id, msgs, captions)
+        except BaseException as exc:
+            for m in msgs:
+                self._finalize_on_error(m, exc)
+            raise
+
+    def _send_album_timed(self, dest_topic_id, msgs, captions):
         with tempfile.TemporaryDirectory(prefix="gori-album-") as directory:
             self._check_disk(directory, sum(max(m.size or 0, 0) for m in msgs))
             subdirs = []
@@ -1563,8 +1914,10 @@ class TelethonTransport:
             if any(self._parallel_eligible(m.size) for m in msgs):
                 # Parts already parallelize each member; members stay
                 # sequential so pooled senders are never oversubscribed.
-                paths = [self._download_one(msg, subdirs[i])
-                         for i, msg in enumerate(msgs)]
+                paths = []
+                for i, msg in enumerate(msgs):
+                    with self._timed("getfile", "dl", msg):
+                        paths.append(self._download_one(msg, subdirs[i]))
             else:
                 # Sequential-parts mode: overlap member downloads
                 # (bounded 3; each bridges to the same event loop).
@@ -1573,11 +1926,15 @@ class TelethonTransport:
                 # atomicity semantics are unchanged. Any failure is
                 # definite (nothing sent) and parks the album whole.
                 from concurrent.futures import ThreadPoolExecutor
+
+                def _dl_timed(m, d):
+                    with self._timed("getfile", "dl", m):
+                        return self._download_one(m, d)
+
                 paths = [None] * len(msgs)
                 with ThreadPoolExecutor(
                         max_workers=min(3, len(msgs))) as pool:
-                    futures = [pool.submit(self._download_one, msg,
-                                           subdirs[i])
+                    futures = [pool.submit(_dl_timed, msg, subdirs[i])
                                for i, msg in enumerate(msgs)]
                     for i, future in enumerate(futures):
                         paths[i] = future.result()
@@ -1586,8 +1943,188 @@ class TelethonTransport:
             for msg, path in zip(msgs, paths):
                 handle = self._parallel_upload_or_none(msg, path)
                 files.append(handle if handle is not None else path)
-            return self._send_file_once(dest_topic_id, files, captions,
-                                        msgs, attributes)
+            with contextlib.ExitStack() as stack:
+                for m in msgs:
+                    stack.enter_context(self._timed("send", "send", m))
+                ids = self._send_file_once(
+                    dest_topic_id, files, captions, msgs, attributes)
+            outcome = ("sent" if isinstance(ids, (list, tuple))
+                       and len(ids) == len(msgs) else "sent_partial")
+            for m in msgs:
+                self._finalize_timing(m, outcome)
+            return ids
+
+    # ------------------------------------------------- prefetch split
+    def prepare(self, dest_topic_id, msg: SourceMessage):
+        """Download + upload-parts for a future commit. PRE-COMMIT
+        ONLY: no message is created, so this may run in the engine's
+        prefetch worker before the file's ledger intent; a crash or
+        discard leaves orphan parts that expire server-side (parts
+        storage life is minutes-to-hours, official files doc) and a
+        local temp dir that discard/close removes.
+
+        Disk budget: live prepared bytes (this transport) never
+        exceed prefetch_disk_budget_bytes (default 6GiB); over
+        budget raises DefiniteSendError phase=prefetch_budget and
+        the engine sends that file the normal way when reached.
+        FloodWait propagates bucketed (getfile/savepart) for the
+        engine flood policy; nothing is retried here beyond the
+        existing download refresh / part transient retries."""
+        self._check_dest_allowed(dest_topic_id)
+        if msg.kind != "media" or msg.media_kind in (
+                "unknown", "missing", "service", "placeholder",
+                "poll", "text"):
+            raise DefiniteSendError(
+                f"media_kind={msg.media_kind or msg.kind} cannot be "
+                "prefetched; normal send route owns this",
+                meta={"phase": "classify", "media_kind": msg.media_kind})
+        self._pace_enabled = True   # pipeline in use: AIMD pace on
+        size = int(msg.size or 0)
+        with self._prepared_lock:
+            if self._prepared_reserved + size > \
+                    self.prefetch_disk_budget_bytes:
+                raise DefiniteSendError(
+                    f"prefetch disk budget: reserved "
+                    f"{self._prepared_reserved} + {size} > "
+                    f"{self.prefetch_disk_budget_bytes}; normal send "
+                    "when reached, nothing prepared",
+                    meta={"phase": "prefetch_budget",
+                          "reserved_bytes": self._prepared_reserved,
+                          "budget_bytes":
+                              self.prefetch_disk_budget_bytes})
+            self._prepared_reserved += size
+        directory = tempfile.mkdtemp(prefix="gori-prepare-")
+        prepared = PreparedFile(
+            dest_topic_id=dest_topic_id, topic_root=msg.topic_root,
+            old_msg_id=msg.old_msg_id, size=size, directory=directory,
+            path="", created_at=time.monotonic())
+        with self._prepared_lock:
+            self._prepared_live[id(prepared)] = prepared
+        try:
+            self._check_disk(directory, msg.size)
+            with self._timed("getfile", "dl", msg):
+                prepared.path = self._download_one(msg, directory)
+            prepared.thumb = self._thumb_for(msg, directory)
+            prepared.handle = self._parallel_upload_or_none(
+                msg, prepared.path)
+            prepared.created_at = time.monotonic()
+            return prepared
+        except BaseException as exc:
+            # Failed prepare owns nothing: cleanup + release budget.
+            # Timing entry stays open on flood (engine retry line),
+            # finalizes on definite failure.
+            self._release_prepared(prepared)
+            self._finalize_on_error(msg, exc)
+            raise
+
+    def _release_prepared(self, prepared):
+        """Idempotent cleanup: temp dir + budget + live set."""
+        if prepared is None:
+            return
+        with self._prepared_lock:
+            if id(prepared) not in self._prepared_live:
+                prepared.discarded = True
+                return
+            self._prepared_live.pop(id(prepared), None)
+            self._prepared_reserved = max(
+                0, self._prepared_reserved - int(prepared.size or 0))
+            prepared.discarded = True
+        shutil.rmtree(prepared.directory, ignore_errors=True)
+
+    def discard_prepared(self, prepared):
+        """Drop a prepared file without committing (adopted instead,
+        wave ended, budget stop). Idempotent; emits its timing line
+        as discarded so wasted prepare work is visible."""
+        if prepared is None:
+            return
+        was_live = id(prepared) in self._prepared_live
+        self._release_prepared(prepared)
+        if was_live:
+            self._finalize_timing(
+                SourceMessage(topic_root=prepared.topic_root,
+                              old_msg_id=prepared.old_msg_id,
+                              size=prepared.size),
+                "discarded")
+
+    def _discard_all_prepared(self):
+        for prepared in list(self._prepared_live.values()):
+            self.discard_prepared(prepared)
+
+    def commit_prepared(self, dest_topic_id, msg: SourceMessage,
+                        caption: str, prepared) -> int:
+        """The single ordered SendMedia gate for a prepared file.
+
+        Key/age/path validation happens BEFORE dispatch: a stale or
+        mismatched handle raises PreparedHandleExpiredError
+        (definite, no message) and the engine reprepares once.
+        Dispatch outcomes map exactly like send(): flood keeps the
+        prepared file for the engine's flood retry (parts
+        unconsumed); ambiguous/definite/success release it, and an
+        ambiguous retry is verify-then-normal-send, never a second
+        commit of the same handle. A definite file-part rejection
+        of an uploaded handle is converted to handle-expired."""
+        self._check_dest_allowed(dest_topic_id)
+        if prepared is None or prepared.discarded or \
+                prepared.dest_topic_id != dest_topic_id or \
+                prepared.topic_root != msg.topic_root or \
+                prepared.old_msg_id != msg.old_msg_id or \
+                prepared.size != int(msg.size or 0):
+            self._release_prepared(prepared)
+            raise PreparedHandleExpiredError(
+                "prepared handle key mismatch/discarded; reprepare",
+                meta={"phase": "prepared_expired",
+                      "old_msg_id": msg.old_msg_id})
+        age = time.monotonic() - prepared.created_at
+        path_ok = bool(prepared.path) and os.path.exists(prepared.path) \
+            and (not msg.size
+                 or os.path.getsize(prepared.path) == msg.size)
+        if age > self.prepared_ttl_seconds or not path_ok:
+            self._release_prepared(prepared)
+            self._finalize_timing(msg, "prepared_expired")
+            raise PreparedHandleExpiredError(
+                f"prepared handle expired (age {age:.0f}s > "
+                f"{self.prepared_ttl_seconds:.0f}s or local file "
+                "gone); reprepare, nothing committed",
+                meta={"phase": "prepared_expired",
+                      "old_msg_id": msg.old_msg_id, "age_s": round(age)})
+        try:
+            with self._timed("send", "send", msg):
+                ids = self._send_file_once(
+                    dest_topic_id,
+                    prepared.handle if prepared.handle is not None
+                    else prepared.path,
+                    caption, [msg], self._attributes_for(msg),
+                    thumb=prepared.thumb)
+        except FloodWaitError:
+            raise   # keep prepared + timing entry for flood retry
+        except DefiniteSendError as exc:
+            self._release_prepared(prepared)
+            if prepared.handle is not None and any(
+                    hint in str(exc).lower().replace("_", "")
+                    for hint in ("filepart", "inputfile",
+                                 "filereference", "partsexpired")):
+                # Server rejected the uploaded parts themselves:
+                # provably no message. Engine reprepares once.
+                raise PreparedHandleExpiredError(
+                    f"uploaded parts rejected/expired ({exc}); "
+                    "reprepare, nothing committed",
+                    meta={"phase": "prepared_expired",
+                          "old_msg_id": msg.old_msg_id}) from None
+            self._finalize_on_error(msg, exc)
+            raise
+        except BaseException as exc:
+            self._release_prepared(prepared)
+            self._finalize_on_error(msg, exc)
+            raise
+        self._release_prepared(prepared)
+        if not ids:
+            exc = AmbiguousSendError(
+                "prepared commit returned no message id; verify "
+                "before any retry")
+            self._finalize_on_error(msg, exc)
+            raise exc
+        self._finalize_timing(msg, "sent")
+        return ids[0]
 
     def send_placeholder(self, dest_topic_id, msg: SourceMessage,
                          text: str) -> int:
@@ -1621,12 +2158,21 @@ class TelethonTransport:
                 mime="text/plain", media_kind="document")
             # Placeholder commit stays on the pilot-proven send_file
             # path even when raw_send is on (order-critical dummy).
-            ids = self._send_file_once(
-                dest_topic_id, path, text, [dummy], None, allow_raw=False)
+            try:
+                with self._timed("send", "send", msg):
+                    ids = self._send_file_once(
+                        dest_topic_id, path, text, [dummy], None,
+                        allow_raw=False)
+            except BaseException as exc:
+                self._finalize_on_error(msg, exc)
+                raise
         if not ids:
-            raise AmbiguousSendError(
+            exc = AmbiguousSendError(
                 "placeholder send returned no message id; "
                 "verify before any retry")
+            self._finalize_on_error(msg, exc)
+            raise exc
+        self._finalize_timing(msg, "placeholder")
         return ids[0]
 
     def _drop_edit_prepared(self):
@@ -1711,8 +2257,9 @@ class TelethonTransport:
         try:
             if prep["path"] is None:
                 self._check_disk(prep["directory"], msg.size)
-                prep["path"] = self._download_one(
-                    msg, prep["directory"])
+                with self._timed("getfile", "dl", msg):
+                    prep["path"] = self._download_one(
+                        msg, prep["directory"])
             if not prep["thumb_done"]:
                 prep["thumb"] = self._thumb_for(
                     msg, prep["directory"])
@@ -1735,28 +2282,45 @@ class TelethonTransport:
             if msg.media_kind in ("video", "animation"):
                 kwargs["supports_streaming"] = msg.supports_streaming
             try:
-                result = self._call(
-                    edit, self.dest_chat_id, new_msg_id,
-                    phase="send", **_supported_kwargs(edit, kwargs))
+                with self._timed("edit", "edit", msg):
+                    result = self._call(
+                        edit, self.dest_chat_id, new_msg_id,
+                        phase="send", **_supported_kwargs(edit, kwargs))
             except Exception as exc:
                 raise _map_send_error(exc, phase="edit_message") \
                     from None
         except FloodWaitError:
-            raise      # keep prepared download/handle for the retry
-        except BaseException:
+            raise      # keep prepared download/handle + timing entry
+            # open for the retry (one line, flood bucket counted)
+        except BaseException as exc:
             self._drop_edit_prepared()
+            self._finalize_on_error(msg, exc)
             raise
         ids = _ids_from_result(result)
         self._drop_edit_prepared()
         if ids and ids[0] != new_msg_id:
-            raise AmbiguousSendError(
+            exc = AmbiguousSendError(
                 f"edit returned id {ids[0]} != placeholder "
                 f"{new_msg_id}; verify before any retry")
+            self._finalize_on_error(msg, exc)
+            raise exc
+        self._finalize_timing(msg, "edited")
         return new_msg_id
 
     # ---------------------------------------------------------------- bot copy
     def bot_copy(self, dest_topic_id, msg: SourceMessage,
                  caption: str) -> int:
+        try:
+            with self._timed("send", "send", msg):
+                new_id = self._bot_copy_impl(dest_topic_id, msg, caption)
+        except BaseException as exc:
+            self._finalize_on_error(msg, exc)
+            raise
+        self._finalize_timing(msg, "sent_bot")
+        return new_id
+
+    def _bot_copy_impl(self, dest_topic_id, msg: SourceMessage,
+                       caption: str) -> int:
         """Bot API copyMessage: no 2GB ceiling, caption override carries
         the marker. meta is ALWAYS a dict (self.last_bot_meta and every
         DefiniteSendError.meta) so build_payload can never crash on it."""

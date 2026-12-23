@@ -58,6 +58,23 @@ shard job into a resume that re-searched/re-verified into the same
 flood; each edit flood retry also re-downloads + re-uploads the
 whole file in the adapter, so storming is self-inflicting.
 
+Slot-recovery append bypass (explicit, gate default OFF): when the
+only unsettled prefix rows are CREATED dummies (status='slot' WITH
+dest id, e.g. 64547/64548 -> dummies 122686/122687, cursor 64546,
+next settled dest 122688), a normal append wave may send pending
+head 64550+ AFTER those dummies -- dest order is preserved because
+the dummies already occupy their positions and Telegram ids only
+increase -- while the slot rows stay unsettled for in-place edit.
+ledger.claim(slot_recovery=True) validates the exact shape
+(slot_recovery_refusal below); engine + bulk_apply then allow ONLY
+created-dummy holes, cursor stays at the settled prefix, and a
+normal wave NEVER creates/sends/edits a slot row. Gate:
+GORI_SLOT_RECOVERY_BYPASS stays 0 until the operator audit is done.
+Recovery of the dummies themselves is case 2: ONE edit at a time,
+by the author shard only (64547 shard2 / 64548 shard3), no parallel
+edits, after flood cooldown, direct-by-id verify before/after;
+only then does the cursor advance over the settled prefix.
+
 Albums (grouped_id), text, poll, service, photo/sticker/voice,
 missing/unknown and oversize messages are ineligible: a single
 dummy cannot be edited into an album member or a photo. A batch
@@ -96,6 +113,58 @@ def slot_ineligible_reason(msg) -> str:
         return "size unknown/zero: edit verify would be blind"
     if msg.size > UPLOAD_CEILING_BYTES:
         return "oversize: exceeds upload ceiling, bot/manual route"
+    return ""
+
+
+def slot_recovery_refusal(slot_rows, cursor, prefix_holes,
+                          pending_head, live_slot_lease):
+    """'' if a slot-recovery append claim may proceed, else reason.
+
+    slot_rows: [{old_msg_id,status,new_msg_id}] for every
+    slot/slot_reserved row in the topic, old-id order.
+    prefix_holes: manifest ids <= max slot id that are neither
+    settled nor created dummies. pending_head: first normal pending
+    old_msg_id (intent/parked/pending/failed/sent_unverified) or
+    None. live_slot_lease: a slot shard claim is unexpired.
+
+    All must hold: at least one slot row; EVERY slot row is a
+    created dummy (status='slot', dest id > 0) -- a slot_reserved
+    row has no dest position yet, sending past it would misorder;
+    dummy dest ids strictly increase with old id; cursor is still
+    before the first dummy (settled prefix intact); no non-dummy
+    hole inside the prefix; normal pending starts strictly after
+    the last dummy; no slot edit wave is concurrently leased."""
+    rows = list(slot_rows or [])
+    if not rows:
+        return "no slot rows: normal claim, no bypass needed"
+    for r in rows:
+        if r.get("status") != "slot":
+            return (f"old_msg_id={r.get('old_msg_id')} status="
+                    f"{r.get('status')!r} has no dummy yet; "
+                    "sending past it would break dest order")
+        nid = r.get("new_msg_id")
+        if isinstance(nid, bool) or not isinstance(nid, int) or nid <= 0:
+            return (f"slot old_msg_id={r.get('old_msg_id')} has no "
+                    "dest dummy id; refusing bypass")
+    dest_ids = [r["new_msg_id"] for r in rows]
+    if dest_ids != sorted(dest_ids) or len(set(dest_ids)) != len(dest_ids):
+        return f"dummy dest ids {dest_ids} not strictly increasing"
+    first_slot = min(r["old_msg_id"] for r in rows)
+    last_slot = max(r["old_msg_id"] for r in rows)
+    if cursor is not None and int(cursor) >= first_slot:
+        return (f"cursor {cursor} already at/past first slot "
+                f"{first_slot}; settled-prefix invariant broken, audit")
+    if prefix_holes:
+        return (f"non-dummy unsettled prefix holes "
+                f"{list(prefix_holes)[:5]} at/below last slot "
+                f"{last_slot}; pending does not start after a "
+                "settled+slot prefix")
+    if pending_head is not None and int(pending_head) <= last_slot:
+        return (f"normal pending head {pending_head} is not after "
+                f"last slot {last_slot}; refusing bypass")
+    if live_slot_lease:
+        return ("slot shard lease live: append wave must not race "
+                "an in-flight slot edit wave")
     return ""
 
 
