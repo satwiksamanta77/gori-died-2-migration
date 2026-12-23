@@ -192,6 +192,375 @@ async def run_download_probe(client, *, shard, source_id, msg_id, env):
     r["pass"]=any(p["ok"] for p in r["probes"])
     emit(env, event="download_probe", **r); return r
 
+# --- Lane A diagnostic probe (2026-12-23): READ-ONLY GetFile matrix ---
+# Target vs control message, fresh sequential client per config (same
+# session, never parallel), request_retries=0, connection_retries=0,
+# flood_sleep_threshold=0. Control is probed FIRST in every client so a
+# hanging target cannot poison the control result. No sends/writes.
+DIAG_TIMEOUT_S = 15
+
+def _diag_media_info(msg):
+    doc = getattr(msg, "document", None)
+    photo = getattr(msg, "photo", None)
+    media = getattr(msg, "media", None)
+    info = {"msg_id": getattr(msg, "id", None),
+            "date": str(getattr(msg, "date", "")),
+            "grouped": bool(getattr(msg, "grouped_id", None)),
+            "media_type": type(media).__name__ if media else None,
+            "ttl_seconds": getattr(media, "ttl_seconds", None)}
+    obj = doc or photo
+    if obj is not None:
+        info.update(dc_id=getattr(obj, "dc_id", None),
+                    size=getattr(obj, "size", None),
+                    mime=getattr(obj, "mime_type", None),
+                    has_file_reference=bool(
+                        getattr(obj, "file_reference", None)))
+        attrs = []
+        for a in (getattr(obj, "attributes", None) or []):
+            attrs.append({"cls": type(a).__name__,
+                          "w": getattr(a, "w", None),
+                          "h": getattr(a, "h", None),
+                          "duration": getattr(a, "duration", None),
+                          "voice": getattr(a, "voice", None),
+                          "round_message": getattr(
+                              a, "round_message", None)})
+        info["attributes"] = attrs
+        for key in ("thumbs", "video_thumbs", "sizes"):
+            vals = getattr(obj, key, None)
+            if vals:
+                info[key] = [{"cls": type(t).__name__,
+                              "type": getattr(t, "type", None),
+                              "w": getattr(t, "w", None),
+                              "h": getattr(t, "h", None),
+                              "size": getattr(t, "size", None)}
+                             for t in vals]
+    return info
+
+def _diag_location(msg, thumb_size=""):
+    from telethon.tl.types import (InputDocumentFileLocation,
+                                   InputPhotoFileLocation)
+    doc = getattr(msg, "document", None)
+    if doc is not None:
+        return InputDocumentFileLocation(
+            id=doc.id, access_hash=doc.access_hash,
+            file_reference=doc.file_reference, thumb_size=thumb_size)
+    photo = getattr(msg, "photo", None)
+    if photo is not None:
+        return InputPhotoFileLocation(
+            id=photo.id, access_hash=photo.access_hash,
+            file_reference=photo.file_reference,
+            thumb_size=thumb_size or "m")
+    raise RuntimeError("message has no document/photo")
+
+async def _diag_getfile(client, msg, *, sender_kind, cdn, env,
+                        thumb_size="", precise=None, offset=0,
+                        limit=131072):
+    """One raw upload.GetFile. sender_kind: direct (exported sender to
+    the document DC, Telethon's own route; main sender when same DC),
+    main (session-DC sender regardless), other (exported sender to a
+    DC that is neither session nor document DC). Follows a CDN
+    redirect with one GetCdnFile when the server returns one."""
+    import asyncio as _a
+    from telethon.tl.functions.upload import (GetCdnFileRequest,
+                                              GetFileRequest)
+    doc = getattr(msg, "document", None) or getattr(msg, "photo", None)
+    doc_dc = getattr(doc, "dc_id", None)
+    session_dc = getattr(client.session, "dc_id", None)
+    sender, borrowed_dc = None, None
+    t0 = time.time()
+    out = {"sender": sender_kind, "cdn_supported": cdn,
+           "thumb_size": thumb_size or None, "precise": precise,
+           "offset": offset, "limit": limit, "doc_dc": doc_dc,
+           "session_dc": session_dc, "ok": False}
+    try:
+        if sender_kind == "main" or doc_dc == session_dc and \
+                sender_kind == "direct":
+            sender = client._sender
+            out["sender_dc"] = session_dc
+        else:
+            if sender_kind == "direct":
+                borrowed_dc = doc_dc
+            else:  # other
+                borrowed_dc = next(
+                    d for d in (2, 5, 4, 3, 1)
+                    if d not in (doc_dc, session_dc))
+            sender = await _a.wait_for(
+                client._borrow_exported_sender(borrowed_dc),
+                DIAG_TIMEOUT_S)
+            out["sender_dc"] = borrowed_dc
+        req = GetFileRequest(location=_diag_location(msg, thumb_size),
+                             offset=offset, limit=limit,
+                             precise=precise, cdn_supported=cdn)
+        result = await _a.wait_for(client._call(sender, req),
+                                   DIAG_TIMEOUT_S)
+        out["result_type"] = type(result).__name__
+        data = getattr(result, "bytes", None)
+        if data is not None:
+            out["bytes"] = len(data)
+            out["ok"] = len(data) > 0
+        elif type(result).__name__ == "FileCdnRedirect":
+            out["cdn_redirect_dc"] = getattr(result, "dc_id", None)
+            cdn_client = await _a.wait_for(
+                client._get_cdn_client(result), DIAG_TIMEOUT_S)
+            for attr in ("request_retries", "_request_retries"):
+                if hasattr(cdn_client, attr):
+                    setattr(cdn_client, attr, 0)
+            cdn_client.flood_sleep_threshold = 0
+            try:
+                cres = await _a.wait_for(
+                    cdn_client._call(
+                        cdn_client._sender,
+                        GetCdnFileRequest(
+                            file_token=result.file_token,
+                            offset=offset, limit=limit)),
+                    DIAG_TIMEOUT_S)
+                out["cdn_result_type"] = type(cres).__name__
+                cdata = getattr(cres, "bytes", None)
+                out["bytes"] = len(cdata) if cdata is not None else 0
+                out["ok"] = bool(cdata)
+            finally:
+                try: await cdn_client.disconnect()
+                except Exception: pass
+        else:
+            out["bytes"] = 0
+    except Exception as e:
+        out["error"] = scrub(f"{type(e).__name__}: {e}", env)
+        out["error_class"] = type(e).__name__
+        secs = getattr(e, "seconds", None)
+        if secs is not None:
+            out["flood_seconds"] = secs
+    finally:
+        if borrowed_dc is not None and sender is not None:
+            try: client._return_exported_sender(borrowed_dc)
+            except Exception: pass
+        out["secs"] = round(time.time() - t0, 2)
+    return out
+
+def _diag_client(env, conn_name, port):
+    from telethon import TelegramClient
+    from telethon.network.connection.http import ConnectionHttp
+    from telethon.network.connection.tcpabridged import \
+        ConnectionTcpAbridged
+    from telethon.network.connection.tcpfull import ConnectionTcpFull
+    from telethon.network.connection.tcpintermediate import \
+        ConnectionTcpIntermediate
+    from telethon.sessions import StringSession
+    conns = {"tcp-full": ConnectionTcpFull,
+             "tcp-abridged": ConnectionTcpAbridged,
+             "tcp-intermediate": ConnectionTcpIntermediate,
+             "http": ConnectionHttp}
+    sess = StringSession(env["TELEGRAM_SESSION"])
+    # Main connection must really use the probed port: rewrite the
+    # session DC port (force_dc_port only rewrites DC options, which
+    # govern exported/cross-DC senders).
+    if sess.dc_id and sess.server_address:
+        sess.set_dc(sess.dc_id, sess.server_address, port)
+    return TelegramClient(
+        sess, int(env["TELEGRAM_API_ID"]), env["TELEGRAM_API_HASH"],
+        connection=conns[conn_name], flood_sleep_threshold=0,
+        request_retries=0, connection_retries=0, retry_delay=1,
+        timeout=10, receive_updates=False, auto_reconnect=False)
+
+async def run_diag_probe(*, shard, source_id, target_id, control_id,
+                         env):
+    """READ-ONLY matrix: media info, transport x port, then (only if
+    the target fails everywhere and the control works) CDN / sender /
+    thumb / precise / offset / limit variants. Stops early on a
+    working target route (confirmed with a second chunk) or on any
+    FloodWait. pass = matrix completed, route_found says whether any
+    route returned target bytes."""
+    import asyncio as _a
+    from gori_deploy.telethon_adapter import force_dc_port
+    r = {"shard": shard, "pass": False, "sends": 0, "writes": 0,
+         "target_id": target_id, "control_id": control_id,
+         "route_found": False, "probes": []}
+    flood = {"hit": False}
+
+    async def fresh(conn, port):
+        c = _diag_client(env, conn, port)
+        force_dc_port(c, port)
+        await _a.wait_for(c.connect(), DIAG_TIMEOUT_S)
+        force_dc_port(c, port)
+        src = await _a.wait_for(c.get_entity(source_id),
+                                DIAG_TIMEOUT_S)
+        msgs = await _a.wait_for(
+            c.get_messages(src, ids=[target_id, control_id]),
+            DIAG_TIMEOUT_S)
+        by_id = {m.id: m for m in msgs if m is not None}
+        return c, by_id
+
+    def record(phase, conn, port, msg_id, res):
+        row = {"phase": phase, "conn": conn, "port": port,
+               "msg_id": msg_id, **res}
+        r["probes"].append(row)
+        emit(env, event="diag_probe", **row)
+        if res.get("flood_seconds") is not None or \
+                "Flood" in str(res.get("error_class", "")):
+            flood["hit"] = True
+        return row
+
+    async def probe_pair(phase, conn, port, **kw):
+        """Fresh client; control first, then target. Returns target
+        row or None when the client itself failed."""
+        c = None
+        try:
+            c, by_id = await fresh(conn, port)
+            r.setdefault("session_dc",
+                         getattr(c.session, "dc_id", None))
+            for mid in (control_id, target_id):
+                msg = by_id.get(mid)
+                if msg is None:
+                    row = record(phase, conn, port, mid,
+                                 {"ok": False,
+                                  "error": "message not fetched"})
+                    if mid == target_id:
+                        return row
+                    continue
+                # Thumb/offset variants are per-message sized.
+                mkw = dict(kw)
+                if mkw.pop("thumb_smallest", False):
+                    doc = getattr(msg, "document", None)
+                    thumbs = getattr(doc, "thumbs", None) or []
+                    mkw["thumb_size"] = (
+                        getattr(thumbs[0], "type", "") if thumbs
+                        else "")
+                    if not mkw["thumb_size"]:
+                        row = record(phase, conn, port, mid,
+                                     {"ok": False,
+                                      "error": "no thumb available"})
+                        if mid == target_id:
+                            return row
+                        continue
+                if mkw.pop("offset_mid", False):
+                    doc = getattr(msg, "document", None)
+                    size = getattr(doc, "size", 0) or 0
+                    mkw["offset"] = (size // 2) // 4096 * 4096
+                res = await _diag_getfile(c, msg, env=env, **mkw)
+                row = record(phase, conn, port, mid, res)
+                if flood["hit"]:
+                    return row if mid == target_id else None
+                if mid == target_id:
+                    return row
+            return None
+        except Exception as e:
+            row = record(phase, conn, port, target_id,
+                         {"ok": False,
+                          "error": scrub(
+                              f"client: {type(e).__name__}: {e}", env),
+                          "error_class": type(e).__name__,
+                          "flood_seconds": getattr(e, "seconds", None)})
+            return row
+        finally:
+            if c is not None:
+                try: await c.disconnect()
+                except Exception: pass
+            await _a.sleep(1)
+
+    try:
+        # Phase M: media info + DC options (tcp-full 443).
+        c, by_id = await fresh("tcp-full", 443)
+        try:
+            me = await _a.wait_for(c.get_me(), DIAG_TIMEOUT_S)
+            r["username"] = getattr(me, "username", None)
+            r["session_dc"] = getattr(c.session, "dc_id", None)
+            r["media"] = [_diag_media_info(by_id[i])
+                          for i in (target_id, control_id)
+                          if i in by_id]
+            from telethon.tl.functions.help import GetConfigRequest
+            cfg = await _a.wait_for(c(GetConfigRequest()),
+                                    DIAG_TIMEOUT_S)
+            r["dc_options"] = [
+                {"id": o.id, "port": o.port, "cdn": bool(o.cdn),
+                 "media_only": bool(getattr(o, "media_only", False)),
+                 "ipv6": bool(o.ipv6),
+                 "static": bool(getattr(o, "static", False))}
+                for o in cfg.dc_options if not o.ipv6]
+            force_dc_port(c, 443)
+        finally:
+            try: await c.disconnect()
+            except Exception: pass
+            await _a.sleep(1)
+        emit(env, event="diag_media", shard=shard,
+             session_dc=r.get("session_dc"), media=r.get("media"),
+             dc_options=r.get("dc_options"), sends=0, writes=0)
+
+        # Phase T: transport x port, direct sender, cdn off.
+        for conn in ("tcp-full", "tcp-abridged", "tcp-intermediate",
+                     "http"):
+            for port in (443, 80):
+                if flood["hit"] or r["route_found"]:
+                    break
+                row = await probe_pair(
+                    "transport", conn, port, sender_kind="direct",
+                    cdn=False)
+                if row and row.get("ok"):
+                    r["route_found"] = True
+                    r["route"] = {k: row.get(k) for k in
+                                  ("phase", "conn", "port", "sender",
+                                   "cdn_supported", "bytes", "secs")}
+                    # Confirm with a second chunk on the same route.
+                    await probe_pair(
+                        "confirm", conn, port, sender_kind="direct",
+                        cdn=False, offset=131072)
+            if flood["hit"] or r["route_found"]:
+                break
+
+        control_ok = any(p["msg_id"] == control_id and p.get("ok")
+                         for p in r["probes"])
+        r["control_ok"] = control_ok
+        # Phase V: variants, only when target failed everywhere but
+        # the control proves the route class works.
+        if not r["route_found"] and not flood["hit"] and control_ok:
+            variants = [
+                ("cdn-true", dict(sender_kind="direct", cdn=True)),
+                ("cdn-none", dict(sender_kind="direct", cdn=None)),
+                ("main-sender", dict(sender_kind="main", cdn=False)),
+                ("other-dc", dict(sender_kind="other", cdn=False)),
+                ("thumb", dict(sender_kind="direct", cdn=False,
+                               thumb_smallest=True)),
+                ("precise", dict(sender_kind="direct", cdn=False,
+                                 precise=True)),
+                ("offset-mid", dict(sender_kind="direct", cdn=False,
+                                    offset_mid=True)),
+                ("limit-4096", dict(sender_kind="direct", cdn=False,
+                                    limit=4096)),
+            ]
+            for phase, kw in variants:
+                if flood["hit"] or r["route_found"]:
+                    break
+                if phase == "main-sender" and \
+                        r.get("session_dc") == next(
+                            (m.get("dc_id") for m in r.get("media", [])
+                             if m["msg_id"] == target_id), None):
+                    emit(env, event="diag_probe", phase=phase,
+                         msg_id=target_id, ok=False,
+                         skipped="session_dc == doc_dc (same as direct)")
+                    continue
+                row = await probe_pair(phase, "tcp-full", 443, **kw)
+                if row and row.get("ok") and not kw.get(
+                        "thumb_smallest"):
+                    r["route_found"] = True
+                    r["route"] = {k: row.get(k) for k in
+                                  ("phase", "conn", "port", "sender",
+                                   "cdn_supported", "bytes", "secs",
+                                   "cdn_redirect_dc")}
+        r["flood_hit"] = flood["hit"]
+        r["target_ok_count"] = sum(
+            1 for p in r["probes"]
+            if p["msg_id"] == target_id and p.get("ok"))
+        r["control_ok"] = any(p["msg_id"] == control_id and p.get("ok")
+                              for p in r["probes"])
+        r["pass"] = not flood["hit"]
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
+        if getattr(e, "seconds", None) is not None:
+            r["flood_hit"] = True
+    emit(env, event="diag_summary", **{k: v for k, v in r.items()
+                                       if k != "probes"},
+         probe_count=len(r["probes"]))
+    return r
+
+
 def turso_select(url, token, sql):
     base = url.strip().rstrip("/")
     if base.startswith("libsql://"): base = "https://" + base[len("libsql://"):]
@@ -241,9 +610,9 @@ def run_turso(env):
 
 def main(argv=None, environ=None) -> int:
     env = os.environ if environ is None else environ
-    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic","download-probe"), required=True)
+    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic","download-probe","diag-probe"), required=True)
     p.add_argument("--shard", default="0"); p.add_argument("--execute", action="store_true")
-    p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15); p.add_argument("--msg", type=int, default=64503); p.add_argument("--chat", choices=("old","new"), default="old")
+    p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15); p.add_argument("--msg", type=int, default=64503); p.add_argument("--chat", choices=("old","new"), default="old"); p.add_argument("--control", type=int, default=64504)
     a = p.parse_args(argv)
     if not a.execute:
         print(json.dumps({"event":"dry_run_plan","mode":a.mode,"sends":0,"writes":0})); return 0
@@ -252,6 +621,7 @@ def main(argv=None, environ=None) -> int:
     need = {"account": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
             "dest-topic": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","NEW_CHAT_ID"),
             "download-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
+            "diag-probe": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID"),
             "bot": ("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH"),
             "turso": ("TURSO_URL","TURSO_DB_TOKEN")}[a.mode]
     missing = [k for k in need if not env.get(k)]
@@ -265,6 +635,9 @@ def main(argv=None, environ=None) -> int:
         print(json.dumps({"event":"bot_token_shape","len":len(t),"colon":t.count(":"),"digits_before_colon":t.split(":")[0].isdigit()}))
     if a.mode == "turso": r = run_turso(env)
     elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
+    elif a.mode == "diag-probe": r = asyncio.run(run_diag_probe(
+        shard=a.shard, source_id=int(env["OLD_CHAT_ID"]),
+        target_id=a.msg, control_id=a.control, env=env))
     elif a.mode == "download-probe": r = asyncio.run(run_download_probe(
         build_client(env, "account"), shard=a.shard,
         source_id=int(env["OLD_CHAT_ID"] if a.chat=="old" else env["NEW_CHAT_ID"]), msg_id=a.msg, env=env))

@@ -186,5 +186,33 @@ class TestB6Workflow(unittest.TestCase):
             self.assertIn(needle, readme)
 
 
+class TestDiagProbeReadOnly(unittest.TestCase):
+    """Lane A diag-probe: read-only GetFile matrix, retries/flood 0."""
+
+    def test_diag_dry_run_plan(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = connectivity_test.main(
+                ["--mode", "diag-probe", "--msg", "64503",
+                 "--control", "64504"])
+        self.assertEqual(code, 0)
+        plan = json.loads(buf.getvalue())
+        self.assertEqual((plan["sends"], plan["writes"]), (0, 0))
+
+    def test_diag_matrix_shape(self):
+        src = read("connectivity_test.py")
+        for needle in ("run_diag_probe", "GetFileRequest",
+                       "tcp-abridged", "tcp-intermediate", "http",
+                       "cdn-true", "other-dc", "thumb_smallest",
+                       "request_retries=0", "connection_retries=0",
+                       "flood_sleep_threshold=0"):
+            self.assertIn(needle, src)
+        vd = read(".github/workflows/verify-dest.yml")
+        self.assertIn("DIAG-64503", vd)
+        self.assertIn("DIAG-64503-S2", vd)
+        self.assertIn("--mode diag-probe --shard 0", vd)
+        self.assertIn("--mode diag-probe --shard 2", vd)
+
+
 if __name__ == "__main__":
     unittest.main()
