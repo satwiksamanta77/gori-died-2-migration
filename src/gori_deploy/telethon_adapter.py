@@ -67,7 +67,8 @@ from gori_fixed.models import (AmbiguousSendError, DefiniteSendError,
                                DestMessage, FloodWaitError, SourceMessage,
                                fingerprint_for, sanitize_file_name)
 
-__all__ = ["TelethonTransport", "MissingEnvError", "force_dc_port_80",
+__all__ = ["TelethonTransport", "MissingEnvError", "force_dc_port",
+           "force_dc_port_80",
            "extract_message_fields", "message_to_source", "message_to_dest",
            "normalize_chat_id"]
 
@@ -102,7 +103,7 @@ def normalize_chat_id(value):
 
 
 # ---------------------------------------------------------------- DC port 80
-def _rewrite_dc_options(options) -> int:
+def _rewrite_dc_options(options, port=80) -> int:
     """Set port=80 on every DC option in a list/tuple/dict of options."""
     count = 0
     if isinstance(options, dict):
@@ -114,27 +115,27 @@ def _rewrite_dc_options(options) -> int:
     for key, opt in items:
         try:
             if isinstance(opt, dict):
-                if opt.get("port") != 80:
-                    opt["port"] = 80
+                if opt.get("port") != port:
+                    opt["port"] = port
                     count += 1
             elif hasattr(opt, "_replace"):          # namedtuple
-                if getattr(opt, "port", None) != 80:
-                    new = opt._replace(port=80)
+                if getattr(opt, "port", None) != port:
+                    new = opt._replace(port=port)
                     if isinstance(options, dict):
                         options[key] = new
                     elif isinstance(options, list):
                         options[key] = new
                     count += 1
             elif hasattr(opt, "port"):
-                if opt.port != 80:
-                    opt.port = 80
+                if opt.port != port:
+                    opt.port = port
                     count += 1
         except Exception:
             continue  # one weird option must not block the rest
     return count
 
 
-def force_dc_port_80(client_or_session) -> int:
+def force_dc_port(client_or_session, port=80) -> int:
     """Rewrite every reachable DC option's port to 80. Returns count.
 
     Telethon/grammers keep DC options in different places and getConfig
@@ -151,7 +152,7 @@ def force_dc_port_80(client_or_session) -> int:
         for attr in ("dc_options", "_dc_options"):
             opts = getattr(obj, attr, None)
             if opts is not None:
-                total += _rewrite_dc_options(opts)
+                total += _rewrite_dc_options(opts, port)
         for attr in ("session", "_session", "config", "_config",
                      "_sender", "sender", "_connection"):
             child = getattr(obj, attr, None)
@@ -159,6 +160,9 @@ def force_dc_port_80(client_or_session) -> int:
                 stack.append(child)
     return total
 
+
+def force_dc_port_80(client_or_session) -> int:
+    return force_dc_port(client_or_session, 80)
 
 # ------------------------------------------------------------------ helpers
 def _get(obj, *names, default=None):
@@ -523,7 +527,7 @@ class TelethonTransport:
 
     def __init__(self, client=None, bot_client=None, source_chat_id=None,
                  dest_chat_id=None, allowed_topics=None, renamed=None,
-                 author_id=None, timeout=1800.0, send_timeout=None,
+                 author_id=None, timeout=1800.0, send_timeout=None, dc_port=80,
                  read_timeout=300.0, bot_timeout=120.0):
         self.client = client
         self.bot_client = bot_client
@@ -544,6 +548,7 @@ class TelethonTransport:
         self.send_timeout = float(send_timeout) if send_timeout else self.timeout
         self.read_timeout = float(read_timeout)
         self.bot_timeout = float(bot_timeout)
+        self.dc_port = int(dc_port)
         self.last_bot_meta = {}          # ALWAYS a dict, never None
         self._raw_cache = {}             # (topic_root, old_msg_id) -> raw msg
         self._topic_by_random = {}       # random_id -> dest id (this process)
@@ -591,10 +596,15 @@ class TelethonTransport:
             connection_retries=1, retry_delay=1)
         bot_client = (_default_bot_http(env[bot_token_env])
                       if bot_token_env else None)
+        # DC port: 80 only where 443 is proxied/blocked (InstaBox).
+        # GitHub runners have open 443; forcing 80 there makes
+        # GetFileRequest time out (pilot reruns 2026-12-23).
+        kwargs.setdefault("dc_port",
+                          int(env.get("GORI_DC_PORT") or 80))
         transport = cls(client=client, bot_client=bot_client,
                         source_chat_id=source_chat_id,
                         dest_chat_id=dest_chat_id, **kwargs)
-        force_dc_port_80(client)
+        force_dc_port(client, transport.dc_port)
         return transport
 
     # ------------------------------------------------------------- loop bridge
@@ -676,11 +686,11 @@ class TelethonTransport:
         clients) and force DC port 80 before AND after connect, because
         getConfig during connect clobbers DC options back to 443."""
         client = self._require_client()
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         connect = getattr(client, "connect", None)
         if callable(connect):
             self._call(connect, phase="read")
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         authorized = getattr(client, "is_user_authorized", None)
         if callable(authorized):
             try:
@@ -742,7 +752,7 @@ class TelethonTransport:
     # ------------------------------------------------------------ source fetch
     def _get_messages(self, chat_id, ids):
         client = self._require_client()
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         try:
             result = self._call(client.get_messages, chat_id, ids=ids,
                                 phase="read")
@@ -854,7 +864,7 @@ class TelethonTransport:
         (topic-created root, pins) are not copies and are excluded;
         unknown media is included so the guard can alarm on it."""
         client = self._require_client()
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         try:
             kw = {"reply_to": dest_topic_id}
             if limit:
@@ -899,7 +909,7 @@ class TelethonTransport:
                         p.kind is inspect.Parameter.VAR_KEYWORD
                         for p in params.values())):
                 try:
-                    force_dc_port_80(client)
+                    force_dc_port(client, self.dc_port)
                     raw_msgs = self._collect(
                         iter_messages, self.dest_chat_id,
                         search=marker_text, reply_to=dest_topic_id)
@@ -969,7 +979,7 @@ class TelethonTransport:
         path = os.path.join(directory, name)
         raw = self._raw_source(msg)
         for attempt in (1, 2, 3, 4, 5):
-            force_dc_port_80(client)   # getConfig may have clobbered 443
+            force_dc_port(client, self.dc_port)   # getConfig may have clobbered 443
             try:
                 result = self._call(client.download_media, raw, file=path,
                                     phase="download")
@@ -1075,7 +1085,7 @@ class TelethonTransport:
         (short/partial lists are returned untouched: the engine parks
         and adopts, this adapter never splits an album silently)."""
         client = self._require_client()
-        force_dc_port_80(client)       # re-assert before upload/copy
+        force_dc_port(client, self.dc_port)       # re-assert before upload/copy
         single = not isinstance(files, (list, tuple))
         random_id = msgs[0].random_id if msgs else 0
         kwargs = {"caption": captions, "reply_to": dest_topic_id,
@@ -1104,7 +1114,7 @@ class TelethonTransport:
 
     def _send_text_once(self, dest_topic_id, text, msg=None):
         client = self._require_client()
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         kwargs = {"reply_to": dest_topic_id}
         if msg is not None:
             kwargs["random_id"] = msg.random_id
@@ -1188,7 +1198,7 @@ class TelethonTransport:
         the marker. meta is ALWAYS a dict (self.last_bot_meta and every
         DefiniteSendError.meta) so build_payload can never crash on it."""
         self._check_dest_allowed(dest_topic_id)
-        force_dc_port_80(self.client)
+        force_dc_port(self.client, self.dc_port)
         payload = {"chat_id": self.dest_chat_id,
                    "from_chat_id": self.source_chat_id,
                    "message_id": msg.old_msg_id,
@@ -1341,7 +1351,7 @@ class TelethonTransport:
         if random_id in self._topic_by_random:
             return self._topic_by_random[random_id]
         client = self._require_client()
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         wanted = self._effective_title(title)
         result = None
         for name in ("create_forum_topic", "create_topic"):
@@ -1385,7 +1395,7 @@ class TelethonTransport:
         """[(topic_id, title, closed, random_id)] via high-level client
         methods when present, else raw GetForumTopicsRequest paging."""
         client = self._require_client()
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         for name in ("get_forum_topics", "list_topics", "find_topics"):
             func = getattr(client, name, None)
             if not callable(func):
@@ -1430,7 +1440,7 @@ class TelethonTransport:
         ids = [int(i) for i in new_msg_ids]
         if not ids:
             return {"confirmed_gone": []}
-        force_dc_port_80(client)
+        force_dc_port(client, self.dc_port)
         try:
             self._call(client.delete_messages, self.dest_chat_id, ids,
                        phase="read")

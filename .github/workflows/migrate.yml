@@ -107,6 +107,7 @@ jobs:
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner: open 443; port 80 GetFile timeouts
     steps:
       - name: Validate dispatch inputs
         shell: bash
