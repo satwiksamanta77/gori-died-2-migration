@@ -75,7 +75,11 @@ def _fetch(transport, topic_root, ids):
 # other bound). 300s matches engine verify's per-search ceiling:
 # a longer flood is a retry-later refusal, not a claim held open.
 RESERVE_FLOOD_CAP_S = 300.0
-RESERVE_FLOOD_MAX_WAITS = 100   # zero/short-flood storm breaker
+# 10, not 100: same storm bound as slot edit (SlotConfig
+# flood_max_waits). Reserve/work-fetch reads are retry-later
+# transient on exhaustion, so a short-flood loop must park
+# after 10 waits instead of hammering search/fetch 100x.
+RESERVE_FLOOD_MAX_WAITS = 10
 
 
 class _ReserveFloodExhausted(RuntimeError):
@@ -364,7 +368,7 @@ def execute_slots(args, ledger, transport, topic_entries,
                 if r.get("slot_shard") == shard]
         ids = [r["old_msg_id"] for r in rows]
         # Source fetch is direct get_messages by id in the adapter;
-        # bound its flood like reserve (shared 300s/100-wait budget,
+        # bound its flood like reserve (shared 300s/10-wait budget,
         # +1s buffer) instead of crashing the shard job into a
         # resume that re-fetches into the same flood. Exhaustion is
         # transient exit 2: nothing sent, dummy/edit state intact,

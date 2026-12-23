@@ -648,7 +648,7 @@ class SlotReserveParkedHeadTest(unittest.TestCase):
             transport=self._flood_transport(
                 msgs, search_always=FloodWaitError(0)))
         self.assertEqual(code, 2, logs)
-        self.assertEqual(sleeps, [1.0] * 100)
+        self.assertEqual(sleeps, [1.0] * 10)  # storm bound, was 100
         self.assertTrue(any(
             e == "slot_reserve_transient"
             and "flood storm" in kw.get("error", "")

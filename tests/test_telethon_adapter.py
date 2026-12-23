@@ -655,6 +655,107 @@ class TestAllowlistSearchDeleteTopics(AdapterTestCase):
             with self.assertRaises(exc_type, msg=behaviour):
                 transport.edit_placeholder(20, 9001, msg, "cap")
 
+    def test_search_dest_flood_propagates_no_list_fallback(self):
+        # Raw Telethon flood class != our FloodWaitError: the old
+        # except swallowed it and issued list_dest(limit=200) into
+        # the same flood. Flood must propagate, one call total.
+        transport = self.make()
+        msg = self.seed_dest()
+        calls = []
+        orig = self.client.iter_messages
+        async def flooding(entity, reply_to=None, search=None):
+            calls.append(search)
+            if search is not None:
+                raise FloodWaitErrorFake(9)
+            async for m in orig(entity, reply_to=reply_to):
+                yield m
+        self.client.iter_messages = flooding
+        with self.assertRaises(FloodWaitError) as ctx:
+            transport.search_dest(
+                20, marker_prefix=msg.idempotency_key[:16])
+        self.assertEqual(ctx.exception.seconds, 9)
+        self.assertEqual(len(calls), 1)   # no 200-message fallback
+        self.assertIsNotNone(calls[0])
+
+    def test_edit_flood_retry_reuses_download_no_research(self):
+        # Shards 2/3 shape: edit commit floods. Retry must be the
+        # edit_message commit only -- no re-download, no search,
+        # no list, same prepared file, same dummy id.
+        transport = self.make()
+        msg = video_source(grouped_id=None)
+        self.client.source_msgs = {100: video_raw()}
+        self.client.edit_behaviour = "flood"
+        with self.assertRaises(FloodWaitError):
+            transport.edit_placeholder(20, 9001, msg, "cap")
+        self.client.edit_behaviour = "ok"
+        self.assertEqual(
+            transport.edit_placeholder(20, 9001, msg, "cap"), 9001)
+        self.assertEqual(len(self.client.downloads), 1)
+        self.assertEqual(len(self.client.edited_messages), 2)
+        first, second = self.client.edited_messages
+        self.assertEqual(first["file"], second["file"])
+        self.assertTrue(second["existed"])
+        self.assertEqual(
+            [r["message"] for r in self.client.edited_messages],
+            [9001, 9001])
+        # Success dropped the prepared cache/temp file.
+        self.assertIsNone(transport._edit_prepared)
+        self.assertFalse(os.path.exists(second["file"]))
+
+    def test_edit_flood_retry_reuses_uploaded_handle(self):
+        # Flood after parallel upload: retry reuses the uploaded
+        # handle; upload parts are not re-sent.
+        transport = self.make()
+        msg = video_source(grouped_id=None)
+        self.client.source_msgs = {100: video_raw()}
+        handle = object()
+        uploads = []
+        transport._parallel_upload_or_none = (
+            lambda m, path: uploads.append(path) or handle)
+        self.client.edit_behaviour = "flood"
+        with self.assertRaises(FloodWaitError):
+            transport.edit_placeholder(20, 9001, msg, "cap")
+        self.client.edit_behaviour = "ok"
+        transport.edit_placeholder(20, 9001, msg, "cap")
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(len(self.client.downloads), 1)
+        self.assertTrue(all(
+            r["file"] is handle
+            for r in self.client.edited_messages))
+
+    def test_upload_flood_retry_keeps_download(self):
+        # Flood during parallel upload: retry uploads again from
+        # the cached local file, never re-downloads.
+        transport = self.make()
+        msg = video_source(grouped_id=None)
+        self.client.source_msgs = {100: video_raw()}
+        attempts = []
+        def upload(m, path):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise FloodWaitError(5)
+            return object()
+        transport._parallel_upload_or_none = upload
+        with self.assertRaises(FloodWaitError):
+            transport.edit_placeholder(20, 9001, msg, "cap")
+        transport.edit_placeholder(20, 9001, msg, "cap")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(len(self.client.downloads), 1)
+        self.assertEqual(len(self.client.edited_messages), 1)
+
+    def test_edit_definite_drops_prepared_cache(self):
+        transport = self.make()
+        msg = video_source(grouped_id=None)
+        self.client.source_msgs = {100: video_raw()}
+        self.client.edit_behaviour = "author"
+        with self.assertRaises(DefiniteSendError):
+            transport.edit_placeholder(20, 9001, msg, "cap")
+        self.assertIsNone(transport._edit_prepared)
+        self.client.edit_behaviour = "ok"
+        transport.edit_placeholder(20, 9001, msg, "cap")
+        self.assertEqual(len(self.client.downloads), 2)
+
     def test_delete_verify_confirmed_gone_only(self):
         transport = self.make()
         self.client.dest_msgs = [raw_msg(i, "x", reply_top=20)

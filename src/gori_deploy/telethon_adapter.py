@@ -642,6 +642,12 @@ class TelethonTransport:
         self._parallel_failures = {}      # phase -> consecutive; breaker at 3
         self._parallel_disabled = False   # circuit breaker (process)
         self.last_parallel_error = ""     # diagnostics only, no secrets
+        # Single-entry prepared-edit cache (see edit_placeholder):
+        # download/thumb/uploaded handle survive a FloodWait retry
+        # so the retry is the edit commit only, never a re-download
+        # + re-upload storm. Bounded to ONE file; evicted on any
+        # other edit, on success, and on definite/ambiguous outcome.
+        self._edit_prepared = None
 
     # ------------------------------------------------------------ env factory
     @classmethod
@@ -924,6 +930,7 @@ class TelethonTransport:
             self._parallel_disabled = True
 
     def close(self):
+        self._drop_edit_prepared()
         if self._transferrer is not None and self._loop is not None:
             try:
                 self._call(self._transferrer.close, timeout=30,
@@ -1144,9 +1151,19 @@ class TelethonTransport:
                             continue
                         topic = _topic_id_of(msg, fallback=dest_topic_id)
                         hits.append(message_to_dest(topic, msg))
-                except FloodWaitError:
-                    raise
-                except Exception:
+                except Exception as exc:
+                    flood = _flood_seconds(exc)
+                    if flood is not None:
+                        # Flooded search: propagate at once. The
+                        # old except-FloodWaitError never matched
+                        # Telethon's own flood class, so the flood
+                        # was swallowed and the empty-hits path
+                        # below immediately issued a 200-message
+                        # list_dest into the same flood -- every
+                        # search_dest cost 2 flooded heavy reads.
+                        # List fallback is for empty/unsupported
+                        # search (indexing lag), never for flood.
+                        raise FloodWaitError(flood) from None
                     hits = []      # fall through to list; never guess
             hits = [h for h in hits
                     if h.marker_key_prefix == marker_prefix
@@ -1612,14 +1629,42 @@ class TelethonTransport:
                 "verify before any retry")
         return ids[0]
 
+    def _drop_edit_prepared(self):
+        prep, self._edit_prepared = self._edit_prepared, None
+        if prep:
+            shutil.rmtree(prep["directory"], ignore_errors=True)
+
     def edit_placeholder(self, dest_topic_id, new_msg_id, msg,
                          caption: str) -> int:
         """Replace a dummy placeholder's media in place with the real
-        file (slot mode). Same download/parallel-upload/attributes/
-        thumb path as send(); the commit is client.edit_message on
-        the EXISTING message id, so destination order cannot move
-        and an ambiguous outcome can be verified/retried on the same
-        id without ever duplicating a message.
+        file (slot mode). Direct-by-id commit: client.edit_message
+        on the EXISTING dummy id only -- no search_dest, no topic
+        list, no verify read in here (slot engine verifies direct
+        get_message(new_msg_id) pre/post). Destination order cannot
+        move and an ambiguous outcome can be verified/retried on
+        the same id without ever duplicating a message.
+
+        Flood shape (shards 2/3, >10 waits, FloodPark): the flood
+        is not a search -- it is this method's own legs. Download
+        (parallel GetFile parts), thumb download, parallel upload
+        (SaveBigFilePart parts) and the edit commit can each flood,
+        and the old TemporaryDirectory body meant EVERY engine
+        FloodWait retry re-ran all of them: re-download + re-thumb
+        + re-upload the whole file to retry one edit_message, each
+        leg re-flooding the account/dest. Prepared state is now
+        cached (single entry, keyed by dest+dummy+source+size):
+        a flood after download retries upload/edit from the local
+        file, a flood after parallel upload retries ONLY the edit
+        commit with the same InputFile(Big) handle (server rejected
+        the edit, handle unconsumed), thumb is fetched at most
+        once. Success / definite / ambiguous drops the cache (an
+        ambiguous edit is verified direct-by-id by the engine
+        before any retry, which then re-prepares cleanly). The
+        engine still bounds total waits (10) and cumulative sleep;
+        this only stops each wait costing a whole file transfer.
+        Sequential path (no parallel handle): Telethon re-uploads
+        internally on edit retry, but download/thumb/search/verify
+        are still never repeated.
 
         Author rule: Telegram requires the message author to edit
         (MESSAGE_AUTHOR_REQUIRED) and edits expire ~48h after
@@ -1646,21 +1691,47 @@ class TelethonTransport:
             raise DefiniteSendError(
                 "client has no edit_message; slot mode unavailable",
                 meta={"phase": "edit"})
-        with tempfile.TemporaryDirectory(prefix="gori-edit-") as directory:
-            self._check_disk(directory, msg.size)
-            path = self._download_one(msg, directory)
-            thumb = self._thumb_for(msg, directory)
-            handle = self._parallel_upload_or_none(msg, path)
+        key = (dest_topic_id, new_msg_id, msg.topic_root,
+               msg.old_msg_id, msg.size, msg.file_name)
+        prep = self._edit_prepared
+        if prep is not None and (prep["key"] != key or (
+                prep["path"] is not None and not (
+                    os.path.exists(prep["path"]) and (
+                        not msg.size or os.path.getsize(
+                            prep["path"]) == msg.size)))):
+            self._drop_edit_prepared()
+            prep = None
+        if prep is None:
+            prep = {"key": key,
+                    "directory": tempfile.mkdtemp(
+                        prefix="gori-edit-"),
+                    "path": None, "thumb": None, "thumb_done": False,
+                    "handle": None, "upload_done": False}
+            self._edit_prepared = prep
+        try:
+            if prep["path"] is None:
+                self._check_disk(prep["directory"], msg.size)
+                prep["path"] = self._download_one(
+                    msg, prep["directory"])
+            if not prep["thumb_done"]:
+                prep["thumb"] = self._thumb_for(
+                    msg, prep["directory"])
+                prep["thumb_done"] = True
+            if not prep["upload_done"]:
+                prep["handle"] = self._parallel_upload_or_none(
+                    msg, prep["path"])
+                prep["upload_done"] = True
             force_dc_port(client, self.dc_port)
             kwargs = {
                 "text": caption,
-                "file": handle if handle is not None else path,
+                "file": (prep["handle"] if prep["handle"] is not None
+                         else prep["path"]),
                 "attributes": self._attributes_for(msg),
                 "force_document": msg.media_kind == "document",
                 "parse_mode": (),
             }
-            if thumb is not None:
-                kwargs["thumb"] = thumb
+            if prep["thumb"] is not None:
+                kwargs["thumb"] = prep["thumb"]
             if msg.media_kind in ("video", "animation"):
                 kwargs["supports_streaming"] = msg.supports_streaming
             try:
@@ -1670,7 +1741,13 @@ class TelethonTransport:
             except Exception as exc:
                 raise _map_send_error(exc, phase="edit_message") \
                     from None
+        except FloodWaitError:
+            raise      # keep prepared download/handle for the retry
+        except BaseException:
+            self._drop_edit_prepared()
+            raise
         ids = _ids_from_result(result)
+        self._drop_edit_prepared()
         if ids and ids[0] != new_msg_id:
             raise AmbiguousSendError(
                 f"edit returned id {ids[0]} != placeholder "
