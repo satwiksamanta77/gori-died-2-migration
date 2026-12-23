@@ -1096,11 +1096,18 @@ class Engine:
                 if self.cfg.bot_fallback and not oversize and not placeholder_only:
                     try:
                         new_id = self.transport.bot_copy(dest_topic_id, msg, caption)
-                    except DefiniteSendError:
+                    except DefiniteSendError as bot_exc:
                         # Both routes definite-failed: consume the attempt
                         # and park (caller), cursor held, never skip.
+                        # Preserve BOTH errors: bot "message to copy not
+                        # found" (bot not in source) must not mask the
+                        # primary download/send failure (pilot rerun).
                         self.ledger.note_attempt(claim, msg, now=self.clock())
-                        raise
+                        raise DefiniteSendError(
+                            f"primary failed: {e}; "
+                            f"bot fallback failed: {bot_exc}",
+                            meta=e.meta if isinstance(e.meta, dict)
+                            else {"phase": "send"}) from None
                     except AmbiguousSendError:
                         self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
                         try:

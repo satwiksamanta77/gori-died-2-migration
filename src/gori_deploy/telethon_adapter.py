@@ -58,6 +58,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -213,6 +214,18 @@ def _is_file_ref_expired(exc):
     return ("filereference" in text.replace("_", "").replace(" ", "")
             or "file reference" in text) and (
                 "expired" in text or "invalid" in text or "reference" in text)
+
+
+def _is_transient_download(exc):
+    """Pre-send download transient: safe to retry download (never send).
+    Pilot rerun 51347130576: GetFileRequest internal timeout with
+    request_retries=0 killed the head file with zero retries."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    text = (type(exc).__name__ + " " + str(exc)).lower()
+    return any(h in text for h in (
+        "timeout", "timed out", "internal issues", "getfile",
+        "connection", "disconnected", "temporarily"))
 
 
 def _definite_meta(exc, phase):
@@ -942,21 +955,32 @@ class TelethonTransport:
         return self._raw_source(msg)
 
     def _download_one(self, msg: SourceMessage, directory: str) -> str:
-        """Download to a sanitized temp path, size-verified. A file-
-        reference expiry refreshes the source message ONCE and retries
-        the download (never the send). All failures here are definite:
-        nothing has been sent yet."""
+        """Download to a sanitized temp path, size-verified. File-
+        reference expiry / transient GetFile timeout refreshes the
+        source message and retries the download up to 3 attempts
+        (never the send). All failures here are definite: nothing
+        has been sent yet."""
         client = self._require_client()
         name = sanitize_file_name(msg.file_name) or f"{msg.old_msg_id}.bin"
         path = os.path.join(directory, name)
         raw = self._raw_source(msg)
-        for attempt in (1, 2):
+        for attempt in (1, 2, 3):
             force_dc_port_80(client)   # getConfig may have clobbered 443
             try:
                 result = self._call(client.download_media, raw, file=path,
                                     phase="download")
             except Exception as exc:
-                if attempt == 1 and _is_file_ref_expired(exc):
+                if attempt < 3 and (_is_file_ref_expired(exc)
+                                    or _is_transient_download(exc)):
+                    # Refresh reference + drop partial file, retry
+                    # DOWNLOAD only. Nothing sent yet: definite-safe.
+                    try:
+                        if os.path.exists(path):
+                            os.remove(path)
+                    except OSError:
+                        pass
+                    time.sleep(getattr(self, "download_retry_delay", 5.0)
+                               * attempt)
                     raw = self._refresh_raw(msg)
                     continue
                 raise _map_download_error(exc) from None

@@ -428,6 +428,19 @@ class TestSend(AdapterTestCase):
         source_gets = [c for c in self.client.get_calls if c[0] == -100111]
         self.assertGreaterEqual(len(source_gets), 2)   # initial + refresh
 
+    def test_transient_download_timeout_retries_then_sends(self):
+        # Pilot rerun 51347130576: GetFile internal timeout, 0 retries.
+        transport = self.make()
+        transport.download_retry_delay = 0
+        self.client.source_msgs[100] = video_raw()
+        self.client.download_errors = [
+            TimeoutError("Timeout while fetching data (GetFileRequest)"),
+            ConnectionError("disconnected")]
+        msg = video_source()
+        new_id = transport.send(20, msg, msg.caption_with_marker(True))
+        self.assertGreater(new_id, 9000)
+        self.assertEqual(len(self.client.downloads), 3)
+
     def test_size_mismatch_is_definite_and_nothing_sent(self):
         transport = self.make()
         raw = video_raw()
