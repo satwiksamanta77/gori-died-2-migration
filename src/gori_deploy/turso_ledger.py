@@ -1649,7 +1649,8 @@ class TursoLedger:
                 ("SELECT 1 AS x FROM uploads WHERE topic_root=? AND "
                  "status IN ('slot','slot_reserved') LIMIT 1",
                  (claim.topic_root,)),
-                ("SELECT old_msg_id, status, fingerprint, new_msg_id "
+                ("SELECT old_msg_id, status, fingerprint, new_msg_id, "
+                 "retry_after "
                  "FROM uploads WHERE topic_root=? AND old_msg_id IN ("
                  + ",".join("?" * len(messages)) + ")",
                  (claim.topic_root,
@@ -1676,6 +1677,16 @@ class TursoLedger:
                     raise HeadOfLineError(
                         f"old_msg_id={m.old_msg_id} status "
                         f"{row['status']!r} cannot reserve a slot")
+                # Parked is eligible only retry-due (retry_after
+                # NULL or <= now); reserve clears retry_after, so
+                # without this gate slotting bypasses park backoff.
+                if row["status"] == "parked" \
+                        and row.get("retry_after") is not None \
+                        and row["retry_after"] > now:
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} parked_not_due "
+                        f"retry_after={row['retry_after']} now={now}; "
+                        "park backoff holds, never skip past it")
                 if row["fingerprint"] not in ("", None, m.fingerprint):
                     raise HeadOfLineError(
                         f"old_msg_id={m.old_msg_id} fingerprint drift")

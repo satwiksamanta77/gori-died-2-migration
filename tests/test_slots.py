@@ -215,6 +215,140 @@ class SlotLedgerTest(unittest.TestCase):
         self.assertEqual(row["placeholder"], 0)
 
 
+class SlotReserveParkedHeadTest(unittest.TestCase):
+    """pilot10-a regression: parked head 64540 + pending tail.
+    Reserve selection must admit a parked retry-due head as the
+    strict-prefix head, block (never skip) a parked not-due or
+    dest-id-holding head, and a clean refusal must not quarantine
+    the topic (flush=False release froze every retry at
+    slot_not_claimed with counts unchanged)."""
+
+    def _setup(self, retry_after, head_new_id=None, n=10,
+               start=64540):
+        ledger = Ledger()
+        ledger.set_epoch("e1")
+        ledger.upsert_topic(TOPIC, "Pratham", closed=True,
+                            allowed=True, top_msg=start + n + 50)
+        ledger.set_dest_mapping(TOPIC, DEST)
+        claim = ledger.claim(TOPIC, "coord", 3600, 2700, now=1000.0)
+        msgs = [msg(start + i) for i in range(n)]
+        ledger.register_manifest(claim, msgs, now=1000.0)
+        for m in msgs:
+            ledger.begin_intent(claim, m, now=1000.0)
+        ledger.park(claim, msgs[0], now=1000.0,
+                    reason="flood_wait", retry_after=retry_after)
+        # Tail back to legacy pending, like the live 635.
+        ledger.db.execute(
+            "UPDATE uploads SET status='pending' WHERE topic_root=? "
+            "AND old_msg_id>?", (TOPIC, start))
+        if head_new_id is not None:
+            ledger.db.execute(
+                "UPDATE uploads SET new_msg_id=? WHERE topic_root=? "
+                "AND old_msg_id=?", (head_new_id, TOPIC, start))
+        ledger.release(claim, flush_confirmed=True, now=1001.0)
+        return ledger, msgs
+
+    def _reserve(self, ledger, msgs, batch="pilot10-a", pilot=10):
+        from types import SimpleNamespace
+        from gori_deploy.slot_cli import execute_slots
+        by_id = {m.old_msg_id: m for m in msgs}
+
+        class Transport:
+            def fetch_source_messages(self, topic_root, ids):
+                return [by_id[i] for i in ids if i in by_id]
+
+            def search_dest(self, dest_topic_id, marker_prefix=""):
+                return []
+
+        args = SimpleNamespace(
+            slot_phase="reserve", topic=TOPIC, pilot=pilot, shard=0,
+            slot_batch_id=batch, budget_minutes=45, lease_minutes=60)
+        logs = []
+        code = execute_slots(
+            args, ledger, Transport(),
+            [{"topic_root": TOPIC, "closed": 1, "allowed": 1,
+              "dest_topic_id": DEST}], "e1",
+            lambda event, **kw: logs.append((event, kw)))
+        return code, logs
+
+    def test_parked_retry_due_head_reserves_strict_prefix(self):
+        ledger, msgs = self._setup(retry_after=1.0)  # long past
+        code, logs = self._reserve(ledger, msgs)
+        self.assertEqual(code, 0, logs)
+        rows = ledger.slot_rows("pilot10-a")
+        self.assertEqual([r["old_msg_id"] for r in rows],
+                         [m.old_msg_id for m in msgs])
+        self.assertEqual(rows[0]["old_msg_id"], 64540)
+        self.assertTrue(all(r["status"] == "slot_reserved"
+                            for r in rows))
+        self.assertIsNone(rows[0]["retry_after"])
+
+    def test_parked_not_due_head_blocks_never_skips_no_quarantine(
+            self):
+        import time as _time
+        ledger, msgs = self._setup(
+            retry_after=_time.time() + 3600)
+        code, logs = self._reserve(ledger, msgs)
+        self.assertEqual(code, 2, logs)
+        self.assertTrue(any(
+            e == "slot_reserve_refused"
+            and "parked_not_due" in kw.get("reason", "")
+            and kw.get("head") == 64540 for e, kw in logs), logs)
+        # Nothing skipped, nothing converted, no batch.
+        self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+        self.assertEqual(ledger.upload(TOPIC, 64540)["status"],
+                         "parked")
+        self.assertTrue(all(
+            ledger.upload(TOPIC, m.old_msg_id)["status"] == "pending"
+            for m in msgs[1:]))
+        # Clean refusal must not quarantine: claimable again, and
+        # once retry-due the same reserve succeeds.
+        self.assertNotEqual(ledger.topic(TOPIC)["status"],
+                            "quarantined")
+        ledger.db.execute(
+            "UPDATE uploads SET retry_after=1.0 WHERE topic_root=? "
+            "AND old_msg_id=64540", (TOPIC,))
+        code, logs = self._reserve(ledger, msgs)
+        self.assertEqual(code, 0, logs)
+        self.assertEqual(len(ledger.slot_rows("pilot10-a")), 10)
+
+    def test_parked_due_head_with_dest_id_blocks_early(self):
+        ledger, msgs = self._setup(retry_after=1.0,
+                                   head_new_id=777001)
+        code, logs = self._reserve(ledger, msgs)
+        self.assertEqual(code, 2, logs)
+        self.assertTrue(any(
+            "dest id" in kw.get("reason", "") for _e, kw in logs),
+            logs)
+        self.assertEqual(ledger.slot_rows("pilot10-a"), [])
+        self.assertTrue(all(
+            ledger.upload(TOPIC, m.old_msg_id)["status"] == "pending"
+            for m in msgs[1:]))
+        self.assertNotEqual(ledger.topic(TOPIC)["status"],
+                            "quarantined")
+
+    def test_ledger_reserve_parked_gate_direct(self):
+        # Defense in depth: direct reserve_slot_batch callers get
+        # the same parked retry-due gate as slot_cli selection.
+        for retry_after, ok in ((1.0, True), (999999.0, False)):
+            ledger, msgs = self._setup(retry_after=retry_after, n=3)
+            claim = ledger.claim(TOPIC, "c2", 3600, 2700,
+                                 now=2000.0)
+            self.assertIsNotNone(claim)
+            if ok:
+                info = ledger.reserve_slot_batch(
+                    claim, "pilot3-a", msgs, shard_count=5,
+                    now=2001.0)
+                self.assertEqual(info["first_old_msg_id"], 64540)
+            else:
+                with self.assertRaises(HeadOfLineError) as ctx:
+                    ledger.reserve_slot_batch(
+                        claim, "pilot3-a", msgs, shard_count=5,
+                        now=2001.0)
+                self.assertIn("parked_not_due", str(ctx.exception))
+                self.assertEqual(ledger.slot_rows("pilot3-a"), [])
+
+
 class SlotEngineTest(unittest.TestCase):
     def _run_all_shards(self, ledger, msgs, transports):
         # Interleave shard work like concurrent jobs: creation turns
@@ -475,6 +609,57 @@ class SlotTursoTest(unittest.TestCase):
         rows = ledger.slot_rows("pilot5-a")
         self.assertEqual(rows[0]["status"], "done")
         self.assertEqual(ledger.topic(100)["cursor"], 11)
+
+    def test_turso_reserve_parked_retry_due_gate(self):
+        # Production ledger: parked head reserves only retry-due.
+        from test_turso_ledger import FakePipeline
+        from gori_deploy.turso_ledger import (TursoClient, TursoLedger,
+                                              apply_migration)
+        for retry_after, ok in ((1.0, True), (999999.0, False)):
+            fake = FakePipeline()
+            client = TursoClient("https://fake.invalid", token="t",
+                                 http_post=fake, sleep=lambda s: None)
+            db = fake.db
+            db.execute("INSERT INTO topics VALUES "
+                       "(100, 'Pratham', 4137, NULL, NULL, 1, 0, 0, "
+                       "0, 200)")
+            for old in range(11, 14):
+                db.execute(
+                    "INSERT INTO uploads (topic_root, old_msg_id, "
+                    "status) VALUES (100, ?, 'pending')", (old,))
+            apply_migration(client)
+            ledger = TursoLedger(client)
+            claim = ledger.claim(100, "coord", 3600, 2700,
+                                 now=1000.0)
+            msgs = [SourceMessage(100, old,
+                                  file_name=f"l{old}.mp4", size=10,
+                                  duration=5, caption="c",
+                                  media_kind="video")
+                    for old in range(11, 14)]
+            ledger.register_manifest(claim, msgs, now=1000.0)
+            for m in msgs:
+                ledger.begin_intent(claim, m, now=1000.0)
+            db.execute(
+                "UPDATE uploads SET status='parked', retry_after=? "
+                "WHERE topic_root=100 AND old_msg_id=11",
+                (retry_after,))
+            # pending_uploads must surface the parked head + gate.
+            rows = ledger.pending_uploads(100, limit=10)
+            self.assertEqual(rows[0]["old_msg_id"], 11)
+            self.assertEqual(rows[0]["status"], "parked")
+            self.assertEqual(rows[0]["retry_after"], retry_after)
+            if ok:
+                info = ledger.reserve_slot_batch(
+                    claim, "pilot3-a", msgs, shard_count=5,
+                    now=1001.0)
+                self.assertEqual(info["first_old_msg_id"], 11)
+            else:
+                with self.assertRaises(HeadOfLineError) as ctx:
+                    ledger.reserve_slot_batch(
+                        claim, "pilot3-a", msgs, shard_count=5,
+                        now=1001.0)
+                self.assertIn("parked_not_due", str(ctx.exception))
+                self.assertEqual(ledger.slot_rows("pilot3-a"), [])
 
 
 if __name__ == "__main__":

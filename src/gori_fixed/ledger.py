@@ -828,6 +828,23 @@ class Ledger:
             f"SELECT {self._LIGHT_COLS} FROM uploads WHERE topic_root=? "
             "ORDER BY old_msg_id", (topic_root,))]
 
+    def pending_uploads(self, topic_root, limit) -> list:
+        """Unsettled uploads in a topic (incl. parked + legacy
+        pending/failed), light columns + park gate, bounded.
+        Mirrors TursoLedger.pending_uploads: slot reserve selection
+        needs status/retry_after/new_msg_id to tell a parked
+        retry-due head (eligible) from parked-not-due or a parked
+        row already holding a dest id (both block, never skip)."""
+        _pos_int("topic_root", topic_root)
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not (1 <= limit <= 500):
+            raise ValueError("pending_uploads limit must be in 1..500")
+        return [dict(r) for r in self.db.execute(
+            f"SELECT {self._LIGHT_COLS}, park_reason, retry_after "
+            "FROM uploads WHERE topic_root=? AND status IN "
+            "('intent','sent_unverified','parked','pending','failed') "
+            "ORDER BY old_msg_id LIMIT ?", (topic_root, limit))]
+
     def uploads_map(self, topic_root) -> dict:
         """{old_msg_id: light row} in ONE query. The engine prefetches
         this per topic/wave instead of upload() per message (33,482
@@ -1183,7 +1200,10 @@ class Ledger:
         """Coordinator (topic claim holder) reserves a strict-prefix
         batch: rows pending/intent/parked/failed -> slot_reserved,
         assigned shard i % shard_count (creator == editor, author-
-        required edit). Refuses settled/slot rows, fingerprint
+        required edit). A parked row is eligible only when retry-due
+        (retry_after NULL or <= now) and holding no dest id: slotting
+        must not bypass the park backoff or duplicate a copy that
+        already landed. Refuses settled/slot rows, fingerprint
         drift, an unsettled manifest head before the batch, or any
         other active batch/slot rows in the topic. Cursor untouched:
         slot rows are unsettled, so head-of-line holds."""
@@ -1235,6 +1255,13 @@ class Ledger:
                     raise HeadOfLineError(
                         f"old_msg_id={m.old_msg_id} status "
                         f"{row['status']!r} cannot reserve a slot")
+                if row["status"] == "parked" \
+                        and row.get("retry_after") is not None \
+                        and row["retry_after"] > now:
+                    raise HeadOfLineError(
+                        f"old_msg_id={m.old_msg_id} parked_not_due "
+                        f"retry_after={row['retry_after']} now={now}; "
+                        "park backoff holds, never skip past it")
                 if row["fingerprint"] not in ("", m.fingerprint):
                     raise HeadOfLineError(
                         f"old_msg_id={m.old_msg_id} fingerprint drift")

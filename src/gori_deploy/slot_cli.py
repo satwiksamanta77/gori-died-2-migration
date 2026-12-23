@@ -4,11 +4,18 @@ Default OFF: cli.execute refuses slot phases unless
 GORI_SLOT_MODE=1, --topic and --pilot are set, and --shard is a
 real shard 0-4. One process = one shard = one session, as always.
 
-reserve (shard 0, topic claim): fetch the strict pending prefix,
-trim at the first slot-ineligible message, refuse if a real copy
-or dummy already exists in dest for any candidate, register the
-manifest, reserve the batch, release the topic claim. No dummy is
-created here (creator must be the editing shard).
+reserve (shard 0, topic claim): fetch the strict unsettled prefix
+-- a parked head is part of that prefix and is eligible when
+retry-due (retry_after NULL/past) with no dest id; a parked
+not-due head, or any candidate already holding a dest id, BLOCKS
+the batch (trim/refuse, never skip to the pending tail). Trim at
+the first slot-ineligible message, refuse if a real copy or dummy
+already exists in dest for any candidate, register the manifest,
+reserve the batch, release the topic claim. No dummy is created
+here (creator must be the editing shard), so a clean refusal has
+sent nothing and must release flush-confirmed: releasing
+unconfirmed quarantines the topic and every retry then fails
+slot_not_claimed with counts frozen (pilot10-a).
 
 work (each shard): claim the (batch, shard) range, fetch own
 source messages, create own dummies in turn order, barrier, edit
@@ -74,13 +81,56 @@ def execute_slots(args, ledger, transport, topic_entries,
         flush = False
         try:
             ledger.assert_epoch(expected_epoch)
-            ids = sorted({r["old_msg_id"] for r in
-                          ledger.pending_uploads(
-                              topic_root,
-                              limit=min(500, args.pilot + 11))})
-            ids = ids[:args.pilot]
+            # Strict unsettled prefix, status-aware. The old code
+            # kept only old_msg_id from pending_uploads, discarding
+            # status/retry_after/new_msg_id: a parked head was
+            # neither explicitly admitted when retry-due nor
+            # cleanly blocked when not-due / already holding a
+            # dest id -- it surfaced only as a late generic
+            # refusal (dest-marker hit / reserve HeadOfLine).
+            # Group siblings by old_msg_id: any sibling holding a
+            # dest id, or parked not-due, blocks that id.
+            now = time.time()
+            by_old = {}
+            for r in ledger.pending_uploads(
+                    topic_root, limit=min(500, args.pilot + 11)):
+                by_old.setdefault(r["old_msg_id"], []).append(r)
+            ids, blocked = [], None
+            for old in sorted(by_old):
+                if len(ids) >= args.pilot:
+                    break
+                sibs = by_old[old]
+                if any(s.get("new_msg_id") for s in sibs):
+                    blocked = (old, "already has a dest id; "
+                               "adopt/repair via normal wave first")
+                    break
+                not_due = [s["retry_after"] for s in sibs
+                           if s.get("status") == "parked"
+                           and s.get("retry_after") is not None
+                           and s["retry_after"] > now]
+                if not_due:
+                    blocked = (old, f"parked_not_due "
+                               f"retry_after={min(not_due)}")
+                    break
+                if not any(s.get("status") in (
+                        "pending", "intent", "parked", "failed",
+                        "sent_unverified") for s in sibs):
+                    blocked = (old, "status "
+                               f"{sibs[0].get('status')!r} cannot "
+                               "reserve a slot")
+                    break
+                ids.append(old)
+            if blocked and not ids:
+                log("slot_reserve_refused", topic_root=topic_root,
+                    head=blocked[0], reason=blocked[1])
+                flush = not hb.lost
+                return 2
+            if blocked:
+                log("slot_batch_trimmed", at=blocked[0],
+                    reason=blocked[1], kept=len(ids))
             if not ids:
                 log("slot_reserve_empty", topic_root=topic_root)
+                flush = not hb.lost
                 return 2
             if hasattr(ledger, "register_expected_ids"):
                 ledger.register_expected_ids(claim, ids)
@@ -99,6 +149,7 @@ def execute_slots(args, ledger, transport, topic_entries,
                 log("slot_reserve_refused", topic_root=topic_root,
                     head=ids[0],
                     reason=reason or "head slot-ineligible")
+                flush = not hb.lost
                 return 2
             # No real copy / dummy may already exist for a candidate:
             # slotting beside one duplicates content in dest.
@@ -111,6 +162,7 @@ def execute_slots(args, ledger, transport, topic_entries,
                         old_msg_id=m.old_msg_id,
                         reason="dest already has marker copy/dummy; "
                                "adopt/repair via normal wave first")
+                    flush = not hb.lost
                     return 2
             ledger.register_manifest(claim, batch)
             # Intent rows must exist before reserve (ledger-first).
@@ -121,7 +173,16 @@ def execute_slots(args, ledger, transport, topic_entries,
             flush = not hb.lost
             log("slot_reserved", **info)
             return 0
-        except (FencingError, LeaseLost, HeadOfLineError) as exc:
+        except HeadOfLineError as exc:
+            # Clean refusal: reserve sends nothing to dest, and
+            # manifest/intent registration is ledgered + idempotent.
+            # Release flush-confirmed (unless the lease was lost)
+            # or the topic quarantines and no retry can ever claim.
+            log("slot_alarm", phase=phase,
+                error=f"{type(exc).__name__}: {exc}")
+            flush = not hb.lost
+            return 3
+        except (FencingError, LeaseLost) as exc:
             log("slot_alarm", phase=phase,
                 error=f"{type(exc).__name__}: {exc}")
             return 3
