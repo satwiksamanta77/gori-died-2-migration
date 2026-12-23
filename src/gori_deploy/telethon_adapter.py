@@ -546,6 +546,13 @@ def _topic_id_of(msg, fallback=None):
                  _get(msg, "message_thread_id"), _get(msg, "topic_id")):
         if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
             return cand
+    # Forum-topic root reply: Telethon sets forum_topic=True and
+    # reply_to_msg_id=<topic id>, reply_to_top_id=None (live proof
+    # 2026-12-23 placeholder 122637 in topic 4137 misread as General).
+    if _get(reply, "forum_topic"):
+        cand = _get(reply, "reply_to_msg_id")
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+            return cand
     return fallback
 
 

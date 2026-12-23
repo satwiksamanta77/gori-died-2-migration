@@ -259,5 +259,20 @@ class TestLaneAPlaceholder(unittest.TestCase):
             self.assertIn("kind=CASE", read(rel), rel)
 
 
+    def test_topic_id_forum_root_reply(self):
+        # Live 2026-12-23: placeholder 122637 in topic 4137 had
+        # forum_topic=True, reply_to_msg_id=4137, top=None and was
+        # misread as General (1), parking a correct send.
+        from types import SimpleNamespace
+        from gori_deploy.telethon_adapter import _topic_id_of
+        msg = SimpleNamespace(reply_to=SimpleNamespace(
+            reply_to_top_id=None, reply_to_msg_id=4137,
+            forum_topic=True))
+        self.assertEqual(_topic_id_of(msg, fallback=1), 4137)
+        plain = SimpleNamespace(reply_to=SimpleNamespace(
+            reply_to_top_id=None, reply_to_msg_id=999,
+            forum_topic=False))
+        self.assertEqual(_topic_id_of(plain, fallback=1), 1)
+
 if __name__ == "__main__":
     unittest.main()
