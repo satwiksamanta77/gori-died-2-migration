@@ -389,6 +389,9 @@ jobs:
 
   slots-shard-3:
     name: slots work/rollback shard 3
+    # Sequential author edits for slot2 recovery (64547 shard2, then
+    # 64548 shard3): parallel edits caused the FloodWait storm.
+    needs: [slots-shard-2]
     if: inputs.phase != 'reserve'
     runs-on: ubuntu-latest
     timeout-minutes: 55
