@@ -145,45 +145,41 @@ async def run_dest_topic(client, *, shard, dest_id, topic_id, limit, env):
 
 
 async def run_download_probe(client, *, shard, source_id, msg_id, env):
-    """READ-ONLY: fetch source msg, try first download chunks only."""
+    """READ-ONLY: first-chunk probes across port/retries configs.
+    Each config is a fresh client, sequential, same session."""
     r = {"shard": shard, "pass": False, "sends": 0, "writes": 0,
          "msg_id": msg_id, "probes": []}
-    try:
-        port = int(env.get("GORI_DC_PORT") or 80)
-        from gori_deploy.telethon_adapter import force_dc_port
-        force_dc_port(client, port); await client.connect()
-        force_dc_port(client, port)
-        me = await client.get_me(); r["username"] = getattr(me,"username",None)
-        r["dc_port"] = port
-        sess = getattr(client, "session", None)
-        r["session_dc"] = getattr(sess, "dc_id", None)
-        src = await client.get_entity(source_id)
-        msgs = await client.get_messages(src, ids=msg_id)
-        msg = msgs[0] if isinstance(msgs, list) else msgs
-        doc = getattr(msg, "document", None)
-        r["doc_dc"] = getattr(doc, "dc_id", None)
-        r["doc_size"] = getattr(doc, "size", None)
-        for part_kb in (512, 128, 64):
-            t0 = time.time()
-            try:
-                async for chunk in client.iter_download(
-                        msg, chunk_size=part_kb*1024):
-                    r["probes"].append({"part_kb": part_kb, "ok": True,
-                        "bytes": len(chunk),
-                        "secs": round(time.time()-t0,2)})
-                    break
-            except Exception as e:
-                r["probes"].append({"part_kb": part_kb, "ok": False,
-                    "error": scrub(f"{type(e).__name__}: {e}", env),
-                    "secs": round(time.time()-t0,2)})
-        r["pass"] = any(p["ok"] for p in r["probes"])
-    except Exception as e:
-        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
-    finally:
-        try: await client.disconnect()
-        except Exception: pass
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from gori_deploy.telethon_adapter import force_dc_port
+    for port, retries in ((443,0),(443,5),(80,5)):
+        c = TelegramClient(StringSession(env["TELEGRAM_SESSION"]),
+            int(env["TELEGRAM_API_ID"]), env["TELEGRAM_API_HASH"],
+            flood_sleep_threshold=0, request_retries=retries,
+            connection_retries=2, retry_delay=1)
+        t0=time.time()
+        try:
+            force_dc_port(c, port); await c.connect(); force_dc_port(c, port)
+            me=await c.get_me(); r["username"]=getattr(me,"username",None)
+            r["session_dc"]=getattr(c.session,"dc_id",None)
+            src=await c.get_entity(source_id)
+            msgs=await c.get_messages(src, ids=msg_id)
+            msg=msgs[0] if isinstance(msgs,list) else msgs
+            doc=getattr(msg,"document",None)
+            r["doc_dc"]=getattr(doc,"dc_id",None); r["doc_size"]=getattr(doc,"size",None)
+            async for chunk in c.iter_download(msg, chunk_size=128*1024):
+                r["probes"].append({"port":port,"retries":retries,"ok":True,
+                    "bytes":len(chunk),"secs":round(time.time()-t0,2)})
+                break
+        except Exception as e:
+            r["probes"].append({"port":port,"retries":retries,"ok":False,
+                "error":scrub(f"{type(e).__name__}: {e}",env),
+                "secs":round(time.time()-t0,2)})
+        finally:
+            try: await c.disconnect()
+            except Exception: pass
+    r["pass"]=any(p["ok"] for p in r["probes"])
     emit(env, event="download_probe", **r); return r
-
 
 def turso_select(url, token, sql):
     base = url.strip().rstrip("/")
