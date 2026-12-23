@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Gori connectivity test -- READ-ONLY. No send/delete/upload/write.
+
+Modes: account (get_me + source/dest entity + newest ids), bot
+(get_me only), turso (SELECT counts only via pipeline HTTP).
+Dry-run default; real needs --execute + GORI_CONNECTIVITY_CONFIRM=
+CONNECTIVITY-ONLY. Secrets by env name only, scrubbed from output.
+"""
+from __future__ import annotations
+import argparse, asyncio, json, os, sys, time, urllib.request, urllib.error
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from session_test import build_client, scrub, emit, _newest_id  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+from gori_deploy.telethon_adapter import force_dc_port_80  # noqa: E402
+
+CONFIRM = "CONNECTIVITY-ONLY"
+
+async def run_account(client, *, shard, source_id, dest_id, env):
+    r = {"shard": shard, "pass": False, "sends": 0, "writes": 0}
+    try:
+        force_dc_port_80(client); await client.connect(); force_dc_port_80(client)
+        me = await client.get_me()
+        if me is None: raise RuntimeError("get_me None (not authorized)")
+        r.update(account_id=me.id, username=getattr(me, "username", None))
+        src = await client.get_entity(source_id); dst = await client.get_entity(dest_id)
+        r["source_title"] = getattr(src, "title", None); r["dest_title"] = getattr(dst, "title", None)
+        r["source_newest_id"] = await _newest_id(client, src)
+        r["dest_newest_id"] = await _newest_id(client, dst)
+        r["pass"] = True
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
+    finally:
+        try: await client.disconnect()
+        except Exception: pass
+    emit(env, event="summary", **r); return r
+
+async def run_bot(client, *, env):
+    r = {"shard": "bot", "pass": False, "sends": 0}
+    try:
+        force_dc_port_80(client); await client.connect(); force_dc_port_80(client)
+        me = await client.get_me()
+        if me is None: raise RuntimeError("bot get_me None")
+        r.update(account_id=me.id, username=getattr(me, "username", None), **{"pass": True})
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env); r["error_class"] = type(e).__name__
+    finally:
+        try: await client.disconnect()
+        except Exception: pass
+    emit(env, event="summary", **r); return r
+
+def turso_select(url, token, sql):
+    base = url.strip().rstrip("/")
+    if base.startswith("libsql://"): base = "https://" + base[len("libsql://"):]
+    body = json.dumps({"requests": [
+        {"type": "execute", "stmt": {"sql": sql}}, {"type": "close"}]}).encode()
+    last = None
+    for attempt in range(6):  # read-only SELECT: retry ambiguous drops safely
+        try:
+            req = urllib.request.Request(base + "/v2/pipeline", data=body, method="POST")
+            req.add_header("Authorization", "Bearer " + token)
+            req.add_header("Content-Type", "application/json")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read())
+            res = data["results"][0]
+            if res["type"] == "error": raise RuntimeError(str(res["error"]))
+            rows = res["response"]["result"]["rows"]
+            return [[c.get("value") for c in row] for row in rows]
+        except Exception as e:
+            last = e; time.sleep(1 + attempt)
+    raise last
+
+def run_turso(env):
+    r = {"shard": "turso", "pass": False, "writes": 0}
+    try:
+        url, token = env["TURSO_URL"], env["TURSO_DB_TOKEN"]
+        if not url or not token: raise RuntimeError("TURSO_URL/TURSO_DB_TOKEN empty")
+        r["host"] = url.split("://")[-1].split("/")[0]
+        r["uploads_by_status"] = {row[0]: int(row[1]) for row in turso_select(
+            url, token, "SELECT status, COUNT(*) FROM uploads GROUP BY status")}
+        r["topics"] = int(turso_select(url, token, "SELECT COUNT(*) FROM topics")[0][0])
+        r["pending_by_topic"] = [
+            {"topic_root": row[0], "pending": int(row[1])} for row in turso_select(
+                url, token,
+                "SELECT topic_root, COUNT(*) FROM uploads WHERE status='pending' "
+                "GROUP BY topic_root ORDER BY COUNT(*) DESC")]
+        r["pass"] = True
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env); r["error_class"] = type(e).__name__
+    emit(env, event="summary", **r); return r
+
+def main(argv=None, environ=None) -> int:
+    env = os.environ if environ is None else environ
+    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso"), required=True)
+    p.add_argument("--shard", default="0"); p.add_argument("--execute", action="store_true")
+    a = p.parse_args(argv)
+    if not a.execute:
+        print(json.dumps({"event":"dry_run_plan","mode":a.mode,"sends":0,"writes":0})); return 0
+    if env.get("GORI_CONNECTIVITY_CONFIRM") != CONFIRM:
+        print(json.dumps({"event":"config_error","error":"confirm mismatch"})); return 4
+    need = {"account": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
+            "bot": ("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH"),
+            "turso": ("TURSO_URL","TURSO_DB_TOKEN")}[a.mode]
+    missing = [k for k in need if not env.get(k)]
+    if missing:
+        print(json.dumps({"event":"config_error","missing":missing})); return 4
+    if a.mode == "turso": r = run_turso(env)
+    elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
+    else: r = asyncio.run(run_account(build_client(env, "account"), shard=a.shard,
+                                      source_id=int(env["OLD_CHAT_ID"]), dest_id=int(env["NEW_CHAT_ID"]), env=env))
+    return 0 if r["pass"] else 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())

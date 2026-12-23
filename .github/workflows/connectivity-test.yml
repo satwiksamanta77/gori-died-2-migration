@@ -1,0 +1,88 @@
+# Gori connectivity test -- READ-ONLY. No send/delete/upload/write.
+# Manual dispatch only, confirm CONNECTIVITY-ONLY. Sequential accounts
+# (session isolation), each job only its own secret. Migrate disabled.
+name: connectivity-test
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type CONNECTIVITY-ONLY"
+        type: string
+        default: ""
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: gori2-connectivity-test
+  cancel-in-progress: false
+jobs:
+  account:
+    name: session ${{ matrix.shard }} read-only
+    if: ${{ inputs.confirm == 'CONNECTIVITY-ONLY' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {shard: "0", secret_name: TELEGRAM_SESSION_0}
+          - {shard: "1", secret_name: TELEGRAM_SESSION_1}
+          - {shard: "2", secret_name: TELEGRAM_SESSION_2}
+          - {shard: "3", secret_name: TELEGRAM_SESSION_3}
+          - {shard: "4", secret_name: TELEGRAM_SESSION_4}
+          - {shard: "shared", secret_name: TELEGRAM_SESSION}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Account connectivity (get_me + entities only)
+        env:
+          TELEGRAM_SESSION: ${{ secrets[matrix.secret_name] }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          GORI_CONNECTIVITY_CONFIRM: ${{ inputs.confirm }}
+          SHARD_LABEL: ${{ matrix.shard }}
+        run: |
+          [[ "$SHARD_LABEL" =~ ^(0|1|2|3|4|shared)$ ]] || exit 1
+          python connectivity_test.py --execute --mode account --shard "$SHARD_LABEL"
+  bot:
+    name: bot get_me only
+    needs: account
+    if: ${{ always() && inputs.confirm == 'CONNECTIVITY-ONLY' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Bot connectivity
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          GORI_CONNECTIVITY_CONFIRM: ${{ inputs.confirm }}
+        run: python connectivity_test.py --execute --mode bot
+  turso:
+    name: turso SELECT counts only
+    needs: bot
+    if: ${{ always() && inputs.confirm == 'CONNECTIVITY-ONLY' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - name: Turso connectivity (SELECT only)
+        env:
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+          GORI_CONNECTIVITY_CONFIRM: ${{ inputs.confirm }}
+        run: python connectivity_test.py --execute --mode turso
