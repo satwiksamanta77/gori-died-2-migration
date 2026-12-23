@@ -88,6 +88,7 @@ jobs:
       # cannot supply or override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_DC_PORT: "443"  # GH runner: open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
     steps:
       - name: Validate pilot guards
         shell: bash

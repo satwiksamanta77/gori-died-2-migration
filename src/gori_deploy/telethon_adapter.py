@@ -31,15 +31,32 @@ Safety rules baked in (see PRE-ENABLE report blockers + MTProto lesson):
   * Secrets are read by env NAME only in ``from_env`` and never logged;
     a missing-env error names the missing variables, never values.
 
+Parallel transfer (opt-in, default OFF; GORI_PARALLEL_CONNECTIONS=1..8,
+GORI_PARALLEL_MIN_MB, GORI_RAW_SEND=1): FastTelethon-style 512KB parts
+over N pooled MTProto connections (parallel_transfer.py) for download
+and for upload-parts, because sequential Telethon parts (128-256KB,
+one connection) cap a leg near 1MB/s at wave RTTs. Parallel phases are
+pre-commit only: download writes a local file, upload returns an
+InputFileBig handle committed through the SAME send_file path (same
+caption/reply_to/attributes/thumb semantics), so order, ledger intent,
+verify/adopt and marker dedupe are unchanged. Any parallel failure
+before commit falls back to the sequential path for that file (flood
+and file-reference expiry never fall back: engine sleep / refresh
+owns them); 3 consecutive parallel failures disable parallel for the
+process. GORI_RAW_SEND=1 additionally commits a single file via raw
+messages.SendMediaRequest carrying the deterministic random_id
+(send_file silently drops random_id); construction/thumb failures
+fall back pre-commit, dispatch failures map exactly like send_file
+(ambiguous = verify/adopt, never a fallback resend).
+
 Known gaps needing live Telethon proof (do not call this done without it):
-  * Telethon's high-level send_file/send_message take NO random_id, so
-    deterministic random_id dedupe needs a raw messages.SendMedia /
-    SendMessage request with a pre-uploaded InputMedia. If the injected
-    client exposes ``send_media_raw``/``send_message_raw`` hooks they are
-    used; otherwise ``random_id`` is passed only when the client's
-    signature accepts it, and marker+fingerprint verify/adopt is the
-    dedupe net. The raw upload path is NOT implemented here because it
-    cannot be proven without a live session.
+  * Parallel transfer and raw SendMedia are fake-tested only. Pilot
+    one file per flag (parallel first, then raw) and verify dest
+    topic/order/caption/size/duration before enabling for a wave.
+    If the injected client exposes ``send_media_raw``/
+    ``send_message_raw`` hooks they are used; otherwise ``random_id``
+    is passed only when the client's signature accepts it, and
+    marker+fingerprint verify/adopt is the dedupe net.
   * Forum-topic raw requests (CreateForumTopic/GetForumTopics), topic
     search indexing lag, album caption/attribute alignment, sticker /
     animation / poll recreation, caption entities (formatting) and
@@ -569,7 +586,10 @@ class TelethonTransport:
                  dest_chat_id=None, allowed_topics=None, renamed=None,
                  author_id=None, timeout=1800.0, send_timeout=None, dc_port=80,
                  read_timeout=300.0, bot_timeout=120.0,
-                 disk_reserve_bytes=512 * 1024 * 1024):
+                 disk_reserve_bytes=512 * 1024 * 1024,
+                 parallel_connections=0,
+                 parallel_min_bytes=8 * 1024 * 1024,
+                 raw_send=False, parallel_transferrer=None):
         self.client = client
         self.bot_client = bot_client
         self.source_chat_id = (normalize_chat_id(source_chat_id)
@@ -598,6 +618,20 @@ class TelethonTransport:
         self._connected = False
         self.disk_reserve_bytes = int(disk_reserve_bytes)
         self.wave_deadline = None  # epoch seconds; set by cli per wave
+        # Parallel transfer: 0 connections = OFF (sequential status quo).
+        # An injected transferrer (tests) also enables it.
+        if isinstance(parallel_connections, bool) or not (
+                0 <= int(parallel_connections) <= 8):
+            raise ValueError("parallel_connections must be 0..8")
+        self.parallel_connections = int(parallel_connections)
+        self.parallel_min_bytes = int(parallel_min_bytes)
+        if self.parallel_min_bytes <= 0:
+            raise ValueError("parallel_min_bytes must be positive")
+        self.raw_send = bool(raw_send)
+        self._transferrer = parallel_transferrer
+        self._parallel_failures = {}      # phase -> consecutive; breaker at 3
+        self._parallel_disabled = False   # circuit breaker (process)
+        self.last_parallel_error = ""     # diagnostics only, no secrets
 
     # ------------------------------------------------------------ env factory
     @classmethod
@@ -659,6 +693,36 @@ class TelethonTransport:
         # GetFileRequest time out (pilot reruns 2026-12-23).
         kwargs.setdefault("dc_port",
                           int(env.get("GORI_DC_PORT") or 80))
+        # Parallel transfer opt-in (default OFF = sequential status
+        # quo). Invalid values refuse before connect, naming the var.
+        if "parallel_connections" not in kwargs:
+            raw_conn = (env.get("GORI_PARALLEL_CONNECTIONS") or "0").strip()
+            try:
+                conn = int(raw_conn)
+            except ValueError:
+                raise ValueError(
+                    "environment variable GORI_PARALLEL_CONNECTIONS "
+                    "must be an integer 0..8") from None
+            if not 0 <= conn <= 8:
+                raise ValueError(
+                    "environment variable GORI_PARALLEL_CONNECTIONS "
+                    "must be an integer 0..8")
+            kwargs["parallel_connections"] = conn
+        if "parallel_min_bytes" not in kwargs and env.get(
+                "GORI_PARALLEL_MIN_MB"):
+            try:
+                min_mb = float(env["GORI_PARALLEL_MIN_MB"])
+            except ValueError:
+                raise ValueError(
+                    "environment variable GORI_PARALLEL_MIN_MB must "
+                    "be a positive number") from None
+            if min_mb <= 0:
+                raise ValueError(
+                    "environment variable GORI_PARALLEL_MIN_MB must "
+                    "be a positive number")
+            kwargs["parallel_min_bytes"] = int(min_mb * 1024 * 1024)
+        kwargs.setdefault("raw_send",
+                          (env.get("GORI_RAW_SEND") or "").strip() == "1")
         transport = cls(client=client, bot_client=bot_client,
                         source_chat_id=source_chat_id,
                         dest_chat_id=dest_chat_id, **kwargs)
@@ -806,7 +870,45 @@ class TelethonTransport:
         self._connected = True
         return self
 
+    # ------------------------------------------------------ parallel transfer
+    def _parallel_eligible(self, size):
+        return (not self._parallel_disabled
+                and (self.parallel_connections > 0
+                     or self._transferrer is not None)
+                and int(size or 0) >= self.parallel_min_bytes)
+
+    def _get_transferrer(self):
+        if self._transferrer is None:
+            from gori_deploy.parallel_transfer import ParallelTransferrer
+            self._transferrer = ParallelTransferrer(
+                self._require_client(), dc_port=self.dc_port,
+                max_connections=self.parallel_connections or 4,
+                min_bytes=self.parallel_min_bytes)
+        return self._transferrer
+
+    def _note_parallel_ok(self, phase):
+        # Per-phase: a healthy download must not reset the upload
+        # failure streak (and vice versa) or the breaker never trips
+        # when exactly one leg is systematically broken.
+        self._parallel_failures[phase] = 0
+
+    def _note_parallel_failure(self, exc, phase):
+        """Circuit breaker: a systematically broken parallel path must
+        not tax every file in the wave with a failed attempt first."""
+        self._parallel_failures[phase] = \
+            self._parallel_failures.get(phase, 0) + 1
+        self.last_parallel_error = (
+            f"{phase} {type(exc).__name__}: {str(exc)[:200]}")
+        if self._parallel_failures[phase] >= 3:
+            self._parallel_disabled = True
+
     def close(self):
+        if self._transferrer is not None and self._loop is not None:
+            try:
+                self._call(self._transferrer.close, timeout=30,
+                           phase="read")
+            except Exception:
+                pass
         client, self._connected = self.client, False
         disconnect = getattr(client, "disconnect", None) if client else None
         if callable(disconnect) and self._loop is not None:
@@ -1079,8 +1181,39 @@ class TelethonTransport:
         name = sanitize_file_name(msg.file_name) or f"{msg.old_msg_id}.bin"
         path = os.path.join(directory, name)
         raw = self._raw_source(msg)
+        parallel_tried = False
         for attempt in (1, 2, 3, 4, 5):
             force_dc_port(client, self.dc_port)   # getConfig may have clobbered 443
+            if not parallel_tried and self._parallel_eligible(msg.size):
+                # Parallel parts first; failure here is pre-commit and
+                # falls back to download_media in the same attempt,
+                # EXCEPT flood / file-reference expiry, which keep
+                # their existing policy (engine sleep / refresh-retry
+                # below) instead of hammering the sequential path.
+                parallel_tried = True
+                try:
+                    self._call(self._get_transferrer().download,
+                               raw, msg.size, path, phase="download")
+                    self._note_parallel_ok("download")
+                    break
+                except Exception as exc:
+                    if _flood_seconds(exc) is not None:
+                        raise _map_download_error(exc) from None
+                    if _is_file_ref_expired(exc):
+                        if attempt < 5:
+                            time.sleep(getattr(
+                                self, "download_retry_delay", 5.0) * attempt)
+                            raw = self._refresh_raw(msg)
+                            parallel_tried = False
+                            continue
+                        raise _map_download_error(exc) from None
+                    self._note_parallel_failure(exc, "download")
+                    try:
+                        if os.path.exists(path):
+                            os.remove(path)
+                    except OSError:
+                        pass
+                    # fall through to sequential download_media
             try:
                 result = self._call(client.download_media, raw, file=path,
                                     phase="download")
@@ -1180,8 +1313,90 @@ class TelethonTransport:
                 out.append({"type": kind, **fields})
         return out
 
+    def _parallel_upload_or_none(self, msg, path):
+        """Parallel-upload parts, return InputFile(Big) handle or None
+        to fall back to send_file(path). Pre-commit only: a failed
+        parts upload created no message (orphan parts expire), so
+        fallback cannot duplicate. FloodWait propagates (engine
+        sleeps); wave-deadline exhaustion stays definite (park /
+        resume next wave) instead of falling back past the budget."""
+        if not self._parallel_eligible(msg.size):
+            return None
+        force_dc_port(self._require_client(), self.dc_port)
+        try:
+            handle = self._call(self._get_transferrer().upload,
+                                path, msg.size, os.path.basename(path),
+                                phase="download")
+        except Exception as exc:
+            flood = _flood_seconds(exc)
+            if flood is not None:
+                raise FloodWaitError(flood) from None
+            if self.wave_deadline and time.time() >= self.wave_deadline:
+                raise DefiniteSendError(
+                    "wave budget exhausted during parallel upload; "
+                    "nothing committed, resume next wave",
+                    meta={"phase": "upload",
+                          "error_type": type(exc).__name__}) from None
+            self._note_parallel_failure(exc, "upload")
+            return None
+        self._note_parallel_ok("upload")
+        return handle
+
+    async def _raw_prepare(self, dest_topic_id, handle_or_path, caption,
+                           msg, attributes, thumb):
+        """Build (but do NOT dispatch) a raw SendMediaRequest carrying
+        the deterministic random_id. Everything here is pre-commit
+        (entity resolve, thumb/sequential upload, media construction
+        via Telethon's own utils.get_attributes/is_image, mirroring
+        _file_to_media), so any failure may safely fall back to
+        send_file. Caption is plain text: send_file's default
+        parse_mode=() also sends it unparsed, entities=None."""
+        from telethon import utils
+        from telethon.tl import functions, types
+        client = self.client
+        entity = await client.get_input_entity(self.dest_chat_id)
+        handle = handle_or_path
+        if isinstance(handle, str):
+            handle = await client.upload_file(
+                handle, file_name=msg.file_name or None)
+        force_document = msg.media_kind == "document"
+        is_image = utils.is_image(handle)
+        if is_image and not force_document:
+            media = types.InputMediaUploadedPhoto(handle)
+        else:
+            attrs, mime = utils.get_attributes(
+                handle, attributes=attributes,
+                mime_type=msg.mime or None,
+                force_document=force_document and not is_image,
+                thumb=thumb)
+            thumb_handle = (await client.upload_file(thumb)
+                            if thumb else None)
+            media = types.InputMediaUploadedDocument(
+                file=handle, mime_type=mime, attributes=attrs,
+                thumb=thumb_handle,
+                force_file=force_document and not is_image,
+                nosound_video=(True if mime.split("/")[0] == "video"
+                               else None))
+        request = functions.messages.SendMediaRequest(
+            entity, media, message=caption,
+            reply_to=types.InputReplyToMessage(dest_topic_id),
+            random_id=msg.random_id)
+        return request, entity
+
+    async def _raw_dispatch(self, request, entity):
+        """Dispatch the prepared SendMediaRequest. From here the
+        outcome mapping is identical to send_file: unknown =
+        ambiguous, verify/adopt, never a fallback resend."""
+        result = await self.client(request)
+        get_response = getattr(self.client, "_get_response_message", None)
+        if callable(get_response):
+            message = get_response(request, result, entity)
+            if message is not None:
+                return message
+        return result
+
     def _send_file_once(self, dest_topic_id, files, captions, msgs,
-                        attributes, thumb=None):
+                        attributes, thumb=None, allow_raw=True):
         """One grouped/single file send. Returns list of new ids as-is
         (short/partial lists are returned untouched: the engine parks
         and adopts, this adapter never splits an album silently)."""
@@ -1202,6 +1417,30 @@ class TelethonTransport:
         # Raw hook first: the only route that can honour deterministic
         # random_id with real Telethon (high-level send_file cannot).
         raw_hook = getattr(client, "send_media_raw", None)
+        if (self.raw_send and allow_raw and single and msgs
+                and not callable(raw_hook)):
+            # Raw SendMedia commit (opt-in). Prepare is pre-commit:
+            # failure falls back to send_file below. Dispatch is the
+            # commit: failure maps like send_file, never falls back.
+            try:
+                request, entity = self._call(
+                    self._raw_prepare, dest_topic_id, files, captions,
+                    msgs[0], attributes, thumb, phase="download")
+            except Exception as exc:
+                flood = _flood_seconds(exc)
+                if flood is not None:
+                    raise FloodWaitError(flood) from None
+                self.last_parallel_error = (
+                    f"raw_prepare {type(exc).__name__}: "
+                    f"{str(exc)[:200]}")
+            else:
+                try:
+                    result = self._call(self._raw_dispatch, request,
+                                        entity, phase="send")
+                except Exception as exc:
+                    raise _map_send_error(exc, phase="send_media_raw") \
+                        from None
+                return _ids_from_result(result)
         try:
             if callable(raw_hook):
                 result = self._call(raw_hook, self.dest_chat_id, files,
@@ -1258,8 +1497,10 @@ class TelethonTransport:
             self._check_disk(directory, msg.size)
             path = self._download_one(msg, directory)
             thumb = self._thumb_for(msg, directory)
+            handle = self._parallel_upload_or_none(msg, path)
             ids = self._send_file_once(
-                dest_topic_id, path, caption, [msg],
+                dest_topic_id, handle if handle is not None else path,
+                caption, [msg],
                 self._attributes_for(msg), thumb=thumb)
         # Temp dir (download + thumb) is always cleaned up above.
         if not ids:
@@ -1276,13 +1517,38 @@ class TelethonTransport:
             return []
         with tempfile.TemporaryDirectory(prefix="gori-album-") as directory:
             self._check_disk(directory, sum(max(m.size or 0, 0) for m in msgs))
-            paths = []
-            for index, msg in enumerate(msgs):
+            subdirs = []
+            for index in range(len(msgs)):
                 subdir = os.path.join(directory, str(index))
                 os.makedirs(subdir, exist_ok=True)
-                paths.append(self._download_one(msg, subdir))
+                subdirs.append(subdir)
+            if any(self._parallel_eligible(m.size) for m in msgs):
+                # Parts already parallelize each member; members stay
+                # sequential so pooled senders are never oversubscribed.
+                paths = [self._download_one(msg, subdirs[i])
+                         for i, msg in enumerate(msgs)]
+            else:
+                # Sequential-parts mode: overlap member downloads
+                # (bounded 3; each bridges to the same event loop).
+                # Order is preserved by index; the grouped commit
+                # below is still the single send, so album order and
+                # atomicity semantics are unchanged. Any failure is
+                # definite (nothing sent) and parks the album whole.
+                from concurrent.futures import ThreadPoolExecutor
+                paths = [None] * len(msgs)
+                with ThreadPoolExecutor(
+                        max_workers=min(3, len(msgs))) as pool:
+                    futures = [pool.submit(self._download_one, msg,
+                                           subdirs[i])
+                               for i, msg in enumerate(msgs)]
+                    for i, future in enumerate(futures):
+                        paths[i] = future.result()
             attributes = [self._attributes_for(m) for m in msgs]
-            return self._send_file_once(dest_topic_id, paths, captions,
+            files = []
+            for msg, path in zip(msgs, paths):
+                handle = self._parallel_upload_or_none(msg, path)
+                files.append(handle if handle is not None else path)
+            return self._send_file_once(dest_topic_id, files, captions,
                                         msgs, attributes)
 
     def send_placeholder(self, dest_topic_id, msg: SourceMessage,
@@ -1309,8 +1575,10 @@ class TelethonTransport:
             dummy = dataclasses.replace(
                 msg, file_name=f"placeholder-{msg.old_msg_id}.txt",
                 mime="text/plain", media_kind="document")
+            # Placeholder commit stays on the pilot-proven send_file
+            # path even when raw_send is on (order-critical dummy).
             ids = self._send_file_once(
-                dest_topic_id, path, text, [dummy], None)
+                dest_topic_id, path, text, [dummy], None, allow_raw=False)
         if not ids:
             raise AmbiguousSendError(
                 "placeholder send returned no message id; "
