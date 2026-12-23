@@ -167,7 +167,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with: {python-version: "3.12"}
       - run: python -m pip install --disable-pip-version-check -r requirements.txt
-      - name: Dest message 122637 + topic 4137 tail (read-only, shard 2)
+      - name: Dest message 122647 + topic 4137 tail (read-only, shard 2)
         env:
           TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_2 }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -182,4 +182,4 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          python connectivity_test.py --execute --mode dest-check --shard 2 --topic 4137 --msg 122637 --limit 15
+          python connectivity_test.py --execute --mode dest-check --shard 2 --topic 4137 --msg 122647 --limit 15
