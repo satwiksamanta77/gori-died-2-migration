@@ -217,8 +217,20 @@ class Engine:
                     and h.author_id != self.cfg.expected_author_id):
                 return False
             return True
-        hits = self.transport.search_dest(
-            dest_topic_id, marker_prefix=msg.idempotency_key[:16])
+        def search(**kw):
+            # FloodWait on verify is not a failure (pilot rerun
+            # 51348642736 parked on flood 3s): sleep + retry search,
+            # bounded. Never blind-resend on a flood.
+            waits = 0
+            while True:
+                try:
+                    return self.transport.search_dest(dest_topic_id, **kw)
+                except FloodWaitError as e:
+                    waits += 1
+                    if waits > 10 or e.seconds > 300:
+                        raise
+                    self.sleeper(e.seconds + 1)
+        hits = search(marker_prefix=msg.idempotency_key[:16])
         marker_matches, placeholder_match = [], None
         for h in hits:
             if h.marker_key_prefix != msg.idempotency_key[:16]:
@@ -247,7 +259,7 @@ class Engine:
             return marker_matches[0]
         if placeholder_match is not None:
             return placeholder_match
-        hits = self.transport.search_dest(dest_topic_id, fingerprint=msg.fingerprint)
+        hits = search(fingerprint=msg.fingerprint)
         for h in sorted(hits, key=lambda d: d.new_msg_id):
             if (h.new_msg_id not in known_new_ids
                     and h.dest_topic_id == dest_topic_id

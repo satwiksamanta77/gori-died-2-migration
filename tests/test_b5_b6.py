@@ -39,8 +39,12 @@ class TestB5DoorsRetired(unittest.TestCase):
         # No send/delete test door returns with it.
         names = sorted(p.name for p in
                        (DEPLOY / ".github/workflows").glob("*.yml"))
+        # verify-dest.yml: read-only dest tail, shard2, no send door.
         self.assertEqual(names, ["connectivity-test.yml", "migrate.yml",
-                                 "pilot.yml"])
+                                 "pilot.yml", "verify-dest.yml"])
+        vd = (DEPLOY / ".github/workflows/verify-dest.yml").read_text()
+        self.assertIn("--mode dest-topic", vd)
+        self.assertNotIn("dry_run", vd)
 
     def test_no_imports_of_retired_modules(self):
         for path in DEPLOY.rglob("*.py"):

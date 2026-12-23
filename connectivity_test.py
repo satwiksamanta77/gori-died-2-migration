@@ -105,6 +105,45 @@ async def run_bot(client, *, env):
         except Exception: pass
     emit(env, event="summary", **r); return r
 
+async def run_dest_topic(client, *, shard, dest_id, topic_id, limit, env):
+    """READ-ONLY dest topic tail: id/date/size/Index/marker only."""
+    import hashlib
+    r = {"shard": shard, "pass": False, "sends": 0, "writes": 0,
+         "dest_topic_id": topic_id, "messages": []}
+    try:
+        force_dc_port_80(client); await client.connect(); force_dc_port_80(client)
+        me = await client.get_me()
+        if me is None: raise RuntimeError("get_me None")
+        r["username"] = getattr(me, "username", None)
+        dst = await client.get_entity(dest_id)
+        async for msg in client.iter_messages(dst, limit=limit,
+                                              reply_to=topic_id):
+            cap = getattr(msg, "message", "") or ""
+            m = re.search(r"Index:\s*(\d+)", cap)
+            doc = getattr(msg, "document", None)
+            size = getattr(doc, "size", None) if doc else None
+            if size is None:
+                media = getattr(msg, "media", None)
+                size = getattr(media, "size", None) if media else None
+            r["messages"].append({
+                "id": msg.id,
+                "date": str(getattr(msg, "date", "")),
+                "size": size,
+                "index": int(m.group(1)) if m else None,
+                "marker": "[gori:v1:" in cap,
+                "caption_sha256": hashlib.sha256(
+                    cap.encode()).hexdigest()[:12],
+                "caption_len": len(cap)})
+        r["count"] = len(r["messages"])
+        r["pass"] = True
+    except Exception as e:
+        r["error"] = scrub(f"{type(e).__name__}: {e}", env)
+    finally:
+        try: await client.disconnect()
+        except Exception: pass
+    emit(env, event="dest_topic", **r); return r
+
+
 def turso_select(url, token, sql):
     base = url.strip().rstrip("/")
     if base.startswith("libsql://"): base = "https://" + base[len("libsql://"):]
@@ -154,14 +193,16 @@ def run_turso(env):
 
 def main(argv=None, environ=None) -> int:
     env = os.environ if environ is None else environ
-    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso"), required=True)
+    p = argparse.ArgumentParser(); p.add_argument("--mode", choices=("account","bot","turso","dest-topic"), required=True)
     p.add_argument("--shard", default="0"); p.add_argument("--execute", action="store_true")
+    p.add_argument("--topic", type=int, default=4137); p.add_argument("--limit", type=int, default=15)
     a = p.parse_args(argv)
     if not a.execute:
         print(json.dumps({"event":"dry_run_plan","mode":a.mode,"sends":0,"writes":0})); return 0
     if env.get("GORI_CONNECTIVITY_CONFIRM") != CONFIRM:
         print(json.dumps({"event":"config_error","error":"confirm mismatch"})); return 4
     need = {"account": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","OLD_CHAT_ID","NEW_CHAT_ID"),
+            "dest-topic": ("TELEGRAM_SESSION","TELEGRAM_API_ID","TELEGRAM_API_HASH","NEW_CHAT_ID"),
             "bot": ("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH"),
             "turso": ("TURSO_URL","TURSO_DB_TOKEN")}[a.mode]
     missing = [k for k in need if not env.get(k)]
@@ -175,6 +216,10 @@ def main(argv=None, environ=None) -> int:
         print(json.dumps({"event":"bot_token_shape","len":len(t),"colon":t.count(":"),"digits_before_colon":t.split(":")[0].isdigit()}))
     if a.mode == "turso": r = run_turso(env)
     elif a.mode == "bot": r = asyncio.run(run_bot(build_client(env, "bot"), env=env))
+    elif a.mode == "dest-topic": r = asyncio.run(run_dest_topic(
+        build_client(env, "account"), shard=a.shard,
+        dest_id=int(env["NEW_CHAT_ID"]), topic_id=a.topic,
+        limit=a.limit, env=env))
     else: r = asyncio.run(run_account(build_client(env, "account"), shard=a.shard,
                                       source_id=int(env["OLD_CHAT_ID"]), dest_id=int(env["NEW_CHAT_ID"]), env=env))
     return 0 if r["pass"] else 2
