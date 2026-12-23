@@ -68,7 +68,7 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          python connectivity_test.py --execute --mode download-probe --shard 0 --chat new --msg 108723
+          python connectivity_test.py --execute --mode download-probe --shard 0 --chat old --msg 64503
   download-probe-shard2:
     name: download probe read-only (shard 2)
     needs: dest-topic
@@ -96,4 +96,4 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          python connectivity_test.py --execute --mode download-probe --shard 2 --chat old --msg 64504
+          python connectivity_test.py --execute --mode download-probe --shard 2 --chat old --msg 64503

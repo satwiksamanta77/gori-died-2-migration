@@ -167,10 +167,21 @@ async def run_download_probe(client, *, shard, source_id, msg_id, env):
             msg=msgs[0] if isinstance(msgs,list) else msgs
             doc=getattr(msg,"document",None)
             r["doc_dc"]=getattr(doc,"dc_id",None); r["doc_size"]=getattr(doc,"size",None)
-            async for chunk in c.iter_download(msg, chunk_size=128*1024):
-                r["probes"].append({"port":port,"retries":retries,"ok":True,
-                    "bytes":len(chunk),"secs":round(time.time()-t0,2)})
-                break
+            got=False
+            for cs,off in ((128*1024,0),(32*1024,0),(128*1024,1024*1024)):
+                tt=time.time()
+                try:
+                    async for chunk in c.iter_download(msg, chunk_size=cs, offset=off):
+                        r["probes"].append({"port":port,"retries":retries,"ok":True,
+                            "chunk":cs,"offset":off,
+                            "bytes":len(chunk),"secs":round(time.time()-tt,2)})
+                        got=True; break
+                except Exception as e:
+                    r["probes"].append({"port":port,"retries":retries,"ok":False,
+                        "chunk":cs,"offset":off,
+                        "error":scrub(f"{type(e).__name__}: {e}",env),
+                        "secs":round(time.time()-tt,2)})
+            if not got: raise RuntimeError("all chunk probes failed")
         except Exception as e:
             r["probes"].append({"port":port,"retries":retries,"ok":False,
                 "error":scrub(f"{type(e).__name__}: {e}",env),
