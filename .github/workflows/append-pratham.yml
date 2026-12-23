@@ -1,0 +1,158 @@
+# Gori died GATE4 pilot -- Pratham 10 ONLY, shard 0 ONLY.
+#
+# Scope is hard-coded, not dispatch-configurable: topic_root 61731
+# (SSC Pratham 2026, head old_msg_id 64503), --pilot 100, --shard 0.
+# No other topic can be selected here: the Doubt topic (skip=1,
+# 4 pending held in queue) and every other pending topic are NOT in
+# this pilot. Discovery is plan-only and is NOT wired in here.
+#
+# Doors: workflow_dispatch ONLY. No schedule, no
+# repository_dispatch, no push/pull_request trigger. The migrate
+# workflow stays disabled_manually and cron schedules stay [] --
+# this file does not enable either. Dispatching this workflow is a
+# separate, explicit operator decision; pushing it runs nothing.
+#
+# Guards (fail closed, before checkout/engine):
+# - confirm must be exactly PILOT10 (both dry-run and execute).
+# - dry_run defaults true. Dry-run receives NO secret values: every
+#   secret env mapping below is conditional on dry_run=false and is
+#   '' otherwise, and the CLI runs --dry-run (sends=0, writes=0).
+# - Execute (dry_run=false) requires the repository variable
+#   vars.EXPECTED_DB_EPOCH non-empty; shell validation refuses
+#   otherwise, the CLI asserts it pre-claim (exit 4 missing /
+#   exit 3 mismatch) and the engine re-asserts in process. The
+#   epoch is never taken from dispatch inputs. This workflow does
+#   not set the variable.
+# - This is the documented break-glass manual door: it bypasses the
+#   panel/cron Workers' dispatch_lock and cron interval ONLY. It
+#   does NOT bypass epoch or per-topic claim fencing. Do not use it
+#   to race a panel/cron wave. Concurrency group gori2-shard-0 is
+#   shared with migrate shard 0, so pilot and migrate shard 0 can
+#   never run at the same time.
+# - Session isolation: the single job receives ONLY
+#   TELEGRAM_SESSION_0, mapped to TELEGRAM_SESSION. No other shard
+#   session, no shared session, no MIGRATE_KEY, no WORKER_URL.
+#   BOT_TOKEN / TURSO_DB_TOKEN / TELEGRAM_API_HASH are shared
+#   secrets (GitHub cannot scope them per job) -- see README-DEPLOY
+#   shared-token risk note.
+# - Budget 45 min < lease 60 min < job timeout 55 min.
+# - B6 (public repo): NO log artifact is uploaded; execute runs
+#   ::add-mask:: every secret value before the engine starts, and
+#   cli.log() redacts secrets/captions/filenames. Secrets are
+#   step-level env on the engine step only, never in run: text.
+# - Album rule: a grouped_id album straddling the pilot-10 cap is
+#   deferred whole, so a real pilot may confirm fewer than 10.
+#   Head-of-line: a missing/wrong-topic head parks, never skips.
+# - Action refs pinned to full commit SHAs (same as migrate.yml:
+#   checkout v7.0.1, setup-python v7.1.0).
+
+name: append-pratham
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type APPEND-PRATHAM to run Pratham append wave (shard 0, max 100, 45m)"
+        type: string
+        default: ""
+        required: true
+      dry_run:
+        description: "Dry-run (plan only, no secrets). Uncheck ONLY for real append execute."
+        type: boolean
+        default: true
+        required: true
+      placeholder_head:
+        description: "Operator placeholder exact head id after diag hang proof, else 0"
+        type: string
+        default: "0"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  pilot-shard-0:
+    name: append-pratham Pratham 10 (shard 0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      CONFIRM_RAW: ${{ inputs.confirm }}
+      # format() keeps boolean false as the string 'false'.
+      DRY_RUN_RAW: ${{ format('{0}', inputs.dry_run) }}
+      PLACEHOLDER_RAW: ${{ inputs.placeholder_head }}
+      # Epoch ONLY from the repository variable; dispatch inputs
+      # cannot supply or override it.
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner: open 443; port 80 GetFile timeouts
+    steps:
+      - name: Validate pilot guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          confirm="${CONFIRM_RAW:-}"
+          dry_run="${DRY_RUN_RAW:-true}"
+          [ "$confirm" = "APPEND-PRATHAM" ] || { echo "::error::confirm must be exactly APPEND-PRATHAM"; exit 1; }
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "${PLACEHOLDER_RAW:-0}" =~ ^[0-9]+$ ]] || { echo "::error::placeholder_head numeric"; exit 1; }
+          if [ "$dry_run" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH repository variable required for execute (fail closed)"; exit 1; fi
+          echo "DRY_RUN=$dry_run" >> "$GITHUB_ENV"
+          echo "validated append confirm=APPEND-PRATHAM dry_run=$dry_run shard=0 topic=61731 pilot=100 placeholder=$PLACEHOLDER_RAW"
+
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run append engine (shard 0 session only, Pratham max100/45m)
+        shell: bash
+        env:
+          # Only shard 0's session, and only on explicit execute.
+          # Dry-run gets '' for every secret below.
+          TELEGRAM_SESSION: ${{ inputs.dry_run == false && secrets.TELEGRAM_SESSION_0 || '' }}
+          TELEGRAM_API_ID: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.dry_run == false && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ inputs.dry_run == false && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ inputs.dry_run == false && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ inputs.dry_run == false && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ inputs.dry_run == false && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ inputs.dry_run == false && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          # B6: mask every secret value (per line) before any output.
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH \
+              BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          # Hard-coded pilot scope: shard 0, Pratham topic_root
+          # 61731, at most 10 pending. No dispatch input can widen it.
+          args=(--shard 0 --pilot 100 --topic 61731
+                --budget-minutes 45 --lease-minutes 60)
+          if [ "${PLACEHOLDER_RAW:-0}" != "0" ]; then args+=(--placeholder-head "$PLACEHOLDER_RAW"); fi
+          if [ "$DRY_RUN" = "false" ]; then
+            # Execute ONLY on explicit dry_run=false (confirm and
+            # epoch already validated above). The confirm flag is
+            # set here, from the validated value, never by payload.
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
