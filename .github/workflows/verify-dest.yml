@@ -7,10 +7,25 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: "Type VERIFY-DEST, DIAG-64503 or DIAG-64503-S2"
+        description: "Type VERIFY-DEST, DIAG-64503, DIAG-64503-S2 or DEST-CHECK"
         type: string
         default: ""
         required: true
+      target:
+        description: "diag target / dest-check msg id (read-only)"
+        type: string
+        default: "64503"
+        required: false
+      control:
+        description: "diag control msg id (read-only)"
+        type: string
+        default: "64504"
+        required: false
+      topic:
+        description: "dest-check topic id (read-only)"
+        type: string
+        default: "4137"
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -36,6 +51,9 @@ jobs:
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
           GORI_CONNECTIVITY_CONFIRM: CONNECTIVITY-ONLY
+          TARGET_RAW: ${{ inputs.target }}
+          CONTROL_RAW: ${{ inputs.control }}
+          TOPIC_RAW: ${{ inputs.topic }}
         run: |
           for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
             _v="${!_n:-}"
@@ -66,6 +84,9 @@ jobs:
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
           GORI_CONNECTIVITY_CONFIRM: CONNECTIVITY-ONLY
+          TARGET_RAW: ${{ inputs.target }}
+          CONTROL_RAW: ${{ inputs.control }}
+          TOPIC_RAW: ${{ inputs.topic }}
         run: |
           for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
             _v="${!_n:-}"
@@ -94,6 +115,9 @@ jobs:
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
           GORI_CONNECTIVITY_CONFIRM: CONNECTIVITY-ONLY
+          TARGET_RAW: ${{ inputs.target }}
+          CONTROL_RAW: ${{ inputs.control }}
+          TOPIC_RAW: ${{ inputs.topic }}
         run: |
           for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
             _v="${!_n:-}"
@@ -121,6 +145,9 @@ jobs:
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
           GORI_CONNECTIVITY_CONFIRM: CONNECTIVITY-ONLY
+          TARGET_RAW: ${{ inputs.target }}
+          CONTROL_RAW: ${{ inputs.control }}
+          TOPIC_RAW: ${{ inputs.topic }}
         run: |
           for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
             _v="${!_n:-}"
@@ -128,7 +155,8 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          python connectivity_test.py --execute --mode diag-probe --shard 0 --msg 64503 --control 64504
+          [[ "$TARGET_RAW" =~ ^[0-9]+$ && "$CONTROL_RAW" =~ ^[0-9]+$ ]] || { echo "::error::target/control must be numeric"; exit 1; }
+          python connectivity_test.py --execute --mode diag-probe --shard 0 --msg "$TARGET_RAW" --control "$CONTROL_RAW"
   diag-probe-shard2:
     name: diag probe 64503 vs 64504 read-only (shard 2)
     if: ${{ inputs.confirm == 'DIAG-64503-S2' }}
@@ -148,6 +176,9 @@ jobs:
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
           GORI_CONNECTIVITY_CONFIRM: CONNECTIVITY-ONLY
+          TARGET_RAW: ${{ inputs.target }}
+          CONTROL_RAW: ${{ inputs.control }}
+          TOPIC_RAW: ${{ inputs.topic }}
         run: |
           for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
             _v="${!_n:-}"
@@ -155,7 +186,8 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          python connectivity_test.py --execute --mode diag-probe --shard 2 --msg 64503 --control 64504
+          [[ "$TARGET_RAW" =~ ^[0-9]+$ && "$CONTROL_RAW" =~ ^[0-9]+$ ]] || { echo "::error::target/control must be numeric"; exit 1; }
+          python connectivity_test.py --execute --mode diag-probe --shard 2 --msg "$TARGET_RAW" --control "$CONTROL_RAW"
   dest-check:
     name: dest message check read-only (shard 2)
     if: ${{ inputs.confirm == 'DEST-CHECK' }}
@@ -175,6 +207,9 @@ jobs:
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
           GORI_CONNECTIVITY_CONFIRM: CONNECTIVITY-ONLY
+          TARGET_RAW: ${{ inputs.target }}
+          CONTROL_RAW: ${{ inputs.control }}
+          TOPIC_RAW: ${{ inputs.topic }}
         run: |
           for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
             _v="${!_n:-}"
@@ -182,4 +217,5 @@ jobs:
               [ -n "$_line" ] && echo "::add-mask::$_line"
             done <<< "$_v"
           done
-          python connectivity_test.py --execute --mode dest-check --shard 2 --topic 4137 --msg 122647 --limit 15
+          [[ "$TARGET_RAW" =~ ^[0-9]+$ && "$TOPIC_RAW" =~ ^[0-9]+$ ]] || { echo "::error::target/topic must be numeric"; exit 1; }
+          python connectivity_test.py --execute --mode dest-check --shard 2 --topic "$TOPIC_RAW" --msg "$TARGET_RAW" --limit 15
