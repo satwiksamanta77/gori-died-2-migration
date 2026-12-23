@@ -363,12 +363,32 @@ def execute_slots(args, ledger, transport, topic_entries,
         rows = [r for r in ledger.slot_rows(args.slot_batch_id)
                 if r.get("slot_shard") == shard]
         ids = [r["old_msg_id"] for r in rows]
-        fetched, missing, wrong = _fetch(transport, topic_root, ids)
+        # Source fetch is direct get_messages by id in the adapter;
+        # bound its flood like reserve (shared 300s/100-wait budget,
+        # +1s buffer) instead of crashing the shard job into a
+        # resume that re-fetches into the same flood. Exhaustion is
+        # transient exit 2: nothing sent, dummy/edit state intact,
+        # resume re-verifies direct-by-dest-id first.
+        try:
+            fetched, missing, wrong = _reserve_flood_retry(
+                lambda: _fetch(transport, topic_root, ids),
+                "work_fetch", {"total_s": 0.0, "waits": 0},
+                deadline, log, sleeper, clock)
+        except (_ReserveFloodExhausted, FloodWaitError) as exc:
+            log("slot_work_transient", phase=phase, shard=shard,
+                error=f"{type(exc).__name__}: {exc}")
+            return 2
         msgs_by_id = {m.old_msg_id: m for m in fetched
                       if m.topic_root == topic_root}
         if phase == "work":
+            # Bounded flood per slot, NOT the whole wave budget:
+            # pilot10 shards 2/3 burned >100 waits on 64547/64548
+            # (each edit retry re-downloads+re-uploads). 900s
+            # cumulative + SlotConfig.flood_max_waits=10 across
+            # verify+edit, then park; resume adopts direct-by-id.
             engine = SlotEngine(ledger, transport, SlotConfig(
-                shard_count=5, flood_cap_s=budget_s),
+                shard_count=5,
+                flood_cap_s=min(budget_s, 900.0)),
                 sleeper=sleeper, clock=clock)
             result = engine.work_shard(
                 slot_claim, dest_topic_id, msgs_by_id,

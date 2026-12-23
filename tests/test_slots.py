@@ -14,7 +14,8 @@ from gori_fixed.ledger import Ledger
 from gori_fixed.models import (AmbiguousSendError, DefiniteSendError,
                                DestMessage, FencingError, FloodWaitError,
                                HeadOfLineError, SourceMessage)
-from gori_fixed.slots import (SlotConfig, SlotEngine, placeholder_text,
+from gori_fixed.slots import (FloodParkError, SlotConfig, SlotEngine,
+                              placeholder_text,
                               slot_ineligible_reason, verify_edited)
 
 DEPLOY = Path(__file__).resolve().parent.parent
@@ -40,6 +41,10 @@ class FakeTransport:
         self.edited = []
         self.edit_script = []   # exceptions to raise on edit
         self.create_script = []
+        self.get_script = []    # exc to raise / None = normal get
+        self.search_script = []  # exc to raise on search_dest
+        self.search_calls = 0
+        self.get_calls = []
 
     def _dummy(self, m, new_id):
         return DestMessage(
@@ -86,10 +91,20 @@ class FakeTransport:
         self.edited.append(m.old_msg_id)
 
     def get_message(self, new_id):
+        self.get_calls.append(new_id)
+        if self.get_script:
+            exc = self.get_script.pop(0)
+            if exc is not None:
+                raise exc
         return self.dest.get(new_id)
 
     def search_dest(self, dest_topic_id, fingerprint="",
                     marker_prefix=""):
+        self.search_calls += 1
+        if self.search_script:
+            exc = self.search_script.pop(0)
+            if exc is not None:
+                raise exc
         return [d for d in self.dest.values()
                 if d.dest_topic_id == dest_topic_id
                 and (not marker_prefix
@@ -733,6 +748,117 @@ class SlotEngineTest(unittest.TestCase):
         self.assertEqual(outcome, "adopted")
         self.assertEqual(ledger.upload(TOPIC, 100)["status"], "done")
         self.assertEqual(len(t.dest), 1)  # never duplicated
+
+    def test_edit_verify_flood_direct_by_id_never_searches(self):
+        # 64547/64548 shape: verify reads flood. Direct
+        # get_message(new_id) sleeps seconds+1 inside the shared
+        # budget and succeeds; search_dest must never run once the
+        # dest id is known.
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        sleeps = []
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=sleeps.append)
+        eng.create_slot(sc0, DEST, msgs[0])
+        row = ledger.slot_rows("pilot10-a")[0]
+        t.search_calls = 0
+        # pre-edit get floods 3s, post-edit get floods 4s
+        t.get_script = [FloodWaitError(3), None,
+                        FloodWaitError(4), None]
+        outcome = eng.edit_slot(sc0, DEST, msgs[0], row)
+        self.assertEqual(outcome, "edited")
+        self.assertEqual(sleeps, [4.0, 5.0])   # seconds+1 buffer
+        self.assertEqual(t.search_calls, 0)
+        self.assertTrue(all(i == row["new_msg_id"]
+                            for i in t.get_calls[-4:]))
+        self.assertEqual(ledger.upload(TOPIC, 100)["status"], "done")
+
+    def test_edit_flood_storm_parks_at_10_waits_no_attempt_burn(self):
+        # Was >100 waits re-downloading/re-uploading per retry.
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        sleeps = []
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=sleeps.append)
+        eng.create_slot(sc0, DEST, msgs[0])
+        row = ledger.slot_rows("pilot10-a")[0]
+        t.edit_script = [FloodWaitError(1)] * 50
+        with self.assertRaises(FloodParkError) as ctx:
+            eng.edit_slot(sc0, DEST, msgs[0], row)
+        self.assertIn("flood storm", str(ctx.exception))
+        self.assertEqual(len(sleeps), 10)      # not 100+
+        self.assertEqual(sleeps, [2.0] * 10)
+        up = ledger.upload(TOPIC, 100)
+        self.assertEqual(up["status"], "slot")  # resume-able dummy
+        self.assertEqual(up["attempts"], 0)     # flood != attempt
+        # Resume with flood gone: same id edits, no duplicate.
+        t.edit_script = []
+        self.assertEqual(eng.edit_slot(sc0, DEST, msgs[0], row),
+                         "edited")
+        self.assertEqual(len(t.dest), 1)
+
+    def test_create_known_dest_id_direct_verify_no_search(self):
+        # Confirm-crash shape: id ledgered, status back at
+        # slot_reserved. Verify direct-by-id, adopt, never search
+        # and never create a second dummy.
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=lambda _: None)
+        new_id = eng.create_slot(sc0, DEST, msgs[0])
+        ledger.db.execute(
+            "UPDATE uploads SET status='slot_reserved' WHERE "
+            "topic_root=? AND old_msg_id=?", (TOPIC, 100))
+        t.search_calls = 0
+        t.search_script = [AssertionError("search must not run")]
+        self.assertEqual(eng.create_slot(sc0, DEST, msgs[0]), new_id)
+        self.assertEqual(t.search_calls, 0)
+        self.assertEqual(len(t.dest), 1)
+        self.assertEqual(ledger.upload(TOPIC, 100)["status"], "slot")
+
+    def test_create_search_flood_bounded_by_verify_cap(self):
+        # Id unknown: search is allowed but bounded -- 200s floods
+        # sleep 201 once (<=300 verify cap), second parks, and no
+        # dummy is blind-created.
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        t.search_script = [FloodWaitError(200)] * 10
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        sleeps = []
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=sleeps.append)
+        with self.assertRaises(FloodParkError) as ctx:
+            eng.create_slot(sc0, DEST, msgs[0])
+        self.assertIn("verify flood", str(ctx.exception))
+        self.assertEqual(sleeps, [201.0])
+        self.assertEqual(t.dest, {})
+        self.assertEqual(ledger.upload(TOPIC, 100)["status"],
+                         "slot_reserved")
+
+    def test_verify_and_edit_share_one_flood_budget(self):
+        # Waits do not reset per phase: 6 verify floods + edit
+        # floods park at 10 total, not 10 per phase.
+        ledger, msgs, _ = setup_ledger(n=5)
+        t = FakeTransport(author=0)
+        sc0 = ledger.claim_slot_shard("pilot10-a", 0, "w0", 3600,
+                                      2700, now=2000.0)
+        sleeps = []
+        eng = SlotEngine(ledger, t, clock=lambda: 2000.0,
+                         sleeper=sleeps.append)
+        eng.create_slot(sc0, DEST, msgs[0])
+        row = ledger.slot_rows("pilot10-a")[0]
+        t.get_script = [FloodWaitError(1)] * 6 + [None]
+        t.edit_script = [FloodWaitError(1)] * 50
+        with self.assertRaises(FloodParkError):
+            eng.edit_slot(sc0, DEST, msgs[0], row)
+        self.assertEqual(len(sleeps), 10)
 
     def test_wrong_author_edit_parks_definite(self):
         ledger, msgs, _ = setup_ledger(n=5)

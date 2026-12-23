@@ -38,6 +38,26 @@ is verify/adopt-or-park (never a blind second dummy, which would
 duplicate the slot); an ambiguous EDIT is verify-then-retry on the
 SAME message id, which can never duplicate a message.
 
+Flood discipline (live pilot10 shards 2/3, old 64547/64548: >100
+waits editing/verifying while 8/10 settled): verify NEVER searches
+when the dest id is known -- pre/post/ambiguous edit verify and
+known-id create verify are direct get_message(new_msg_id) only.
+search_dest (server marker search, empty -> 200-message topic list
+fallback) runs only when no dest id exists yet (pre-create adopt
+check / ambiguous create). ALL flood in one create/edit -- verify
+reads, search, send/edit -- shares ONE cumulative budget: at most
+flood_max_waits waits (default 10, was 100), verify-bucket sleeps
+capped at verify_flood_cap_s, total capped at flood_cap_s, sleep is
+seconds+1 (exact-seconds sleep wakes inside the flood window and
+re-floods instantly, as reserve/engine-verify already knew), and
+exhaustion parks WITHOUT consuming an attempt: resume re-verifies
+direct-by-id first, so a landed edit adopts and an unlanded one
+retries the same id. Unbounded verify flood previously escaped
+work_shard entirely (only Definite/LeaseLost caught), crashing the
+shard job into a resume that re-searched/re-verified into the same
+flood; each edit flood retry also re-downloads + re-uploads the
+whole file in the adapter, so storming is self-inflicting.
+
 Albums (grouped_id), text, poll, service, photo/sticker/voice,
 missing/unknown and oversize messages are ineligible: a single
 dummy cannot be edited into an album member or a photo. A batch
@@ -136,6 +156,12 @@ def verify_edited(dest, msg, dest_topic_id) -> str:
     return ""
 
 
+class FloodParkError(DefiniteSendError):
+    """Flood budget exhausted: park for resume. Distinct so callers
+    never count it as a definite attempt (3 storms must not kill a
+    slot whose dummy/edit is perfectly healthy)."""
+
+
 @dataclass
 class SlotConfig:
     shard_count: int = 5
@@ -143,6 +169,8 @@ class SlotConfig:
     edit_start_deadline_s: float = 36 * 3600.0   # refuse edit start
     edit_hard_deadline_s: float = 48 * 3600.0    # Telegram expiry
     flood_cap_s: float = 2700.0    # cumulative flood per message
+    flood_max_waits: int = 10      # waits per create/edit, ALL phases
+    verify_flood_cap_s: float = 300.0  # verify/search bucket cap
     poll_s: float = 5.0            # creation-turn / barrier polling
     marker_enabled: bool = True
 
@@ -152,8 +180,12 @@ class SlotConfig:
             raise ValueError("shard_count must be 1..8")
         if isinstance(self.max_attempts, bool) or self.max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
+        if isinstance(self.flood_max_waits, bool) or not isinstance(
+                self.flood_max_waits, int) \
+                or not (1 <= self.flood_max_waits <= 100):
+            raise ValueError("flood_max_waits must be int 1..100")
         for name in ("edit_start_deadline_s", "edit_hard_deadline_s",
-                     "flood_cap_s", "poll_s"):
+                     "flood_cap_s", "verify_flood_cap_s", "poll_s"):
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, (int, float)) \
                     or not math.isfinite(v) or v <= 0:
@@ -189,32 +221,74 @@ class SlotEngine:
         self.sleeper, self.clock = sleeper, clock
 
     # -- helpers ------------------------------------------------------
-    def _flood_gate(self, exc, flood_total, flood_waits, deadline):
-        """Returns (total, waits) after sleeping, or raises
-        DefiniteSendError when flood is malformed/storm/over cap or
-        would burn the wave/edit deadline. Flood never consumes an
-        attempt and never moves a cursor."""
-        if isinstance(exc.seconds, bool) or not isinstance(
-                exc.seconds, (int, float)) \
-                or not math.isfinite(exc.seconds) or exc.seconds < 0:
-            raise DefiniteSendError(
-                f"malformed flood wait {exc.seconds!r}; park")
-        flood_waits += 1
-        flood_total += exc.seconds
-        if flood_waits > 100:
-            raise DefiniteSendError("flood storm (>100 waits); park")
-        if flood_total > self.cfg.flood_cap_s:
-            raise DefiniteSendError(
-                f"cumulative flood {flood_total}s exceeds cap; park")
-        if deadline is not None and self.clock() + exc.seconds > deadline:
-            raise DefiniteSendError(
-                "flood wait would exceed deadline; park for resume")
-        self.sleeper(exc.seconds)
-        return flood_total, flood_waits
+    @staticmethod
+    def _flood_state():
+        return {"waits": 0, "total_s": 0.0, "verify_s": 0.0}
 
-    def _search_placeholder(self, dest_topic_id, msg):
-        hits = self.transport.search_dest(
-            dest_topic_id, marker_prefix=msg.idempotency_key[:16])
+    def _flood_gate(self, exc, state, deadline, bucket, what):
+        """Sleep out one FloodWait inside the shared per-slot budget,
+        or raise FloodParkError (no sleep) when malformed / storm /
+        over the total or verify cap / past deadline. Sleep is
+        seconds+1: exact-seconds wakes inside the flood window and
+        re-floods at once (the >100-wait storm shape). Flood never
+        consumes an attempt and never moves a cursor."""
+        seconds = exc.seconds
+        if isinstance(seconds, bool) or not isinstance(
+                seconds, (int, float)) \
+                or not math.isfinite(seconds) or seconds < 0:
+            raise FloodParkError(
+                f"malformed flood wait {seconds!r} during {what}; park")
+        sleep_s = float(seconds) + 1.0
+        if state["waits"] + 1 > self.cfg.flood_max_waits:
+            raise FloodParkError(
+                f"flood storm during {what} "
+                f"(>{self.cfg.flood_max_waits} waits, "
+                f"{state['total_s']:.0f}s slept); park for resume, "
+                "verify direct-by-id before any retry")
+        if state["total_s"] + sleep_s > self.cfg.flood_cap_s:
+            raise FloodParkError(
+                f"cumulative flood {state['total_s'] + sleep_s:.0f}s "
+                f"would exceed cap {self.cfg.flood_cap_s:.0f}s "
+                f"during {what}; park for resume")
+        if bucket == "verify" and state["verify_s"] + sleep_s \
+                > self.cfg.verify_flood_cap_s:
+            raise FloodParkError(
+                f"verify flood {state['verify_s'] + sleep_s:.0f}s "
+                f"would exceed cap {self.cfg.verify_flood_cap_s:.0f}s "
+                f"during {what}; park for resume (direct get_message "
+                "by dest id, never a search loop)")
+        if deadline is not None and self.clock() + sleep_s > deadline:
+            raise FloodParkError(
+                f"flood wait during {what} would exceed deadline; "
+                "park for resume")
+        state["waits"] += 1
+        state["total_s"] += sleep_s
+        if bucket == "verify":
+            state["verify_s"] += sleep_s
+        self.sleeper(sleep_s)
+
+    def _bounded_read(self, call, state, deadline, what):
+        """One read-only verify call, sleeping out FloodWaits inside
+        the shared budget. Non-flood errors propagate to the caller."""
+        while True:
+            try:
+                return call()
+            except FloodWaitError as e:
+                self._flood_gate(e, state, deadline, "verify", what)
+
+    def _get_direct(self, new_msg_id, state, deadline, what):
+        """Direct get_messages by known dest id -- the ONLY verify
+        read once an id exists. Never search_dest/list fallback."""
+        return self._bounded_read(
+            lambda: self.transport.get_message(new_msg_id),
+            state, deadline, what)
+
+    def _search_placeholder(self, dest_topic_id, msg, state, deadline):
+        # Search ONLY because no dest id is known yet (adopt check).
+        hits = self._bounded_read(
+            lambda: self.transport.search_dest(
+                dest_topic_id, marker_prefix=msg.idempotency_key[:16]),
+            state, deadline, "placeholder search")
         dummies = [h for h in hits
                    if h.fingerprint == "placeholder:" + msg.fingerprint
                    and h.dest_topic_id == dest_topic_id]
@@ -231,12 +305,49 @@ class SlotEngine:
         (creation order is destination order)."""
         row = self.ledger.begin_slot_create(
             slot_claim, msg, now=self.clock())
-        if row["status"] in ("slot", "done") and row.get("new_msg_id"):
-            return row["new_msg_id"]      # already created (resume)
-        # Prior ambiguous create may have landed: adopt, never post
-        # a second dummy beside it.
+        state = self._flood_state()   # one budget: verify+search+send
+        known_id = row.get("new_msg_id")
+        if known_id:
+            # Dest id known (created, or confirm crashed after the
+            # id was ledgered): direct get_message by id ONLY.
+            # Searching here was the flood loop -- marker search +
+            # 200-message list fallback on every resume, for a
+            # message whose id we already hold.
+            if row["status"] == "done":
+                return known_id
+            dest = self._get_direct(known_id, state, deadline,
+                                    "known-id placeholder verify")
+            if row["status"] not in ("slot", "slot_reserved"):
+                raise DefiniteSendError(
+                    f"known dest id {known_id} with status "
+                    f"{row['status']!r}; park for repair, never "
+                    "search/create beside it")
+            if dest is not None and not verify_edited(
+                    dest, msg, dest_topic_id):
+                # Edit already landed; ledger the slot so edit_slot
+                # adopts it direct-by-id. Never dummy beside it.
+                self.ledger.confirm_slot_created(
+                    slot_claim, msg, known_id, now=self.clock())
+                return known_id
+            bad = verify_placeholder(dest, msg, dest_topic_id)
+            if bad:
+                raise DefiniteSendError(
+                    f"known-id placeholder verify: {bad}; park, "
+                    "never search/create a second dummy beside a "
+                    "known dest id")
+            if row["status"] != "slot":
+                self.ledger.confirm_slot_created(
+                    slot_claim, msg, known_id, now=self.clock())
+            return known_id
+        # No dest id yet. Prior ambiguous create may have landed:
+        # bounded marker search to adopt, never post a second dummy
+        # beside it. Flood here parks (FloodParkError), it does not
+        # crash the shard into a re-search resume loop.
         try:
-            dummies, reals = self._search_placeholder(dest_topic_id, msg)
+            dummies, reals = self._search_placeholder(
+                dest_topic_id, msg, state, deadline)
+        except FloodParkError:
+            raise
         except Exception as e:
             raise DefiniteSendError(
                 f"placeholder verify search failed ({type(e).__name__}: "
@@ -257,7 +368,6 @@ class SlotEngine:
                 slot_claim, msg, dummies[0].new_msg_id, now=self.clock())
             return dummies[0].new_msg_id
         text = placeholder_text(msg)
-        flood_total, flood_waits = 0.0, 0
         while True:
             self.ledger.heartbeat_slot(
                 slot_claim, self.cfg.flood_cap_s + 3600.0,
@@ -267,16 +377,18 @@ class SlotEngine:
                     dest_topic_id, msg, text)
                 break
             except FloodWaitError as e:
-                flood_total, flood_waits = self._flood_gate(
-                    e, flood_total, flood_waits, deadline)
+                self._flood_gate(e, state, deadline, "send",
+                                 "placeholder create")
                 continue
             except AmbiguousSendError:
-                # Dummy may exist. Verify/adopt; if search finds
-                # nothing the outcome is still unproven (indexing
-                # lag), so park instead of posting a second dummy.
+                # Dummy may exist, id unknown: bounded search/adopt;
+                # if it finds nothing the outcome is still unproven
+                # (indexing lag), so park instead of a second dummy.
                 try:
                     dummies, _ = self._search_placeholder(
-                        dest_topic_id, msg)
+                        dest_topic_id, msg, state, deadline)
+                except FloodParkError:
+                    raise
                 except Exception as ve:
                     raise DefiniteSendError(
                         f"placeholder create ambiguous and verify "
@@ -295,7 +407,8 @@ class SlotEngine:
                 or new_id <= 0:
             raise DefiniteSendError(
                 f"malformed placeholder id {new_id!r}; park")
-        dest = self.transport.get_message(new_id)
+        dest = self._get_direct(new_id, state, deadline,
+                                "post-create verify")
         bad = verify_placeholder(dest, msg, dest_topic_id)
         if bad:
             # Dummy landed somewhere/wrong shape: ledger it anyway
@@ -327,7 +440,11 @@ class SlotEngine:
                     f"{self.cfg.edit_start_deadline_s:.0f}s (Telegram "
                     "edit expiry ~48h); park for rollback decision, "
                     "do not start an upload that may straddle expiry")
-        dest = self.transport.get_message(new_id)
+        # One flood budget for pre-verify + edit + post-verify, and
+        # every verify is direct get_message(new_id): no search.
+        state = self._flood_state()
+        dest = self._get_direct(new_id, state, deadline,
+                                "pre-edit verify")
         if dest is not None and not verify_edited(dest, msg,
                                                   dest_topic_id):
             # Crash/ambiguous edit already landed: adopt, no re-edit.
@@ -343,7 +460,7 @@ class SlotEngine:
                 f"slot attempt cap {self.cfg.max_attempts} reached; "
                 "parked for human")
         caption = msg.caption_with_marker(self.cfg.marker_enabled)
-        flood_total, flood_waits, tries = 0.0, 0, 0
+        tries = 0
         while True:
             tries += 1
             self.ledger.heartbeat_slot(
@@ -353,14 +470,18 @@ class SlotEngine:
                 self.transport.edit_placeholder(
                     dest_topic_id, new_id, msg, caption)
             except FloodWaitError as e:
-                flood_total, flood_waits = self._flood_gate(
-                    e, flood_total, flood_waits, deadline)
+                # Bounded: storm parks for resume instead of
+                # re-downloading + re-uploading the whole file on
+                # every wait (adapter edit retry shape).
+                self._flood_gate(e, state, deadline, "edit",
+                                 "placeholder edit")
                 continue
             except AmbiguousSendError:
                 # Same message id: verify, then retry is safe (edit
                 # cannot duplicate a message). Still-dummy = edit
                 # did not land; real = adopt; anything else parks.
-                dest = self.transport.get_message(new_id)
+                dest = self._get_direct(new_id, state, deadline,
+                                        "ambiguous-edit verify")
                 if dest is not None and not verify_edited(
                         dest, msg, dest_topic_id):
                     self.ledger.settle_slot_done(
@@ -383,7 +504,8 @@ class SlotEngine:
                     slot_claim, msg, now=self.clock())
                 raise
             break
-        dest = self.transport.get_message(new_id)
+        dest = self._get_direct(new_id, state, deadline,
+                                "post-edit verify")
         bad = verify_edited(dest, msg, dest_topic_id)
         if bad:
             if not verify_placeholder(dest, msg, dest_topic_id):
