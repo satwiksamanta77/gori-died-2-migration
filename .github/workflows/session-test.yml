@@ -6,7 +6,12 @@
 # sees ONLY its own session secret. Per account: get_me, source/dest
 # access + newest ids, send 1 marked text + 1 small file to the dest
 # Backup topic (4119, empty, not a course topic), verify, delete,
-# verify gone. Bot job: get_me only.
+# verify gone AS THE SENDER ONLY. That sender-view check proved
+# nothing for shard 0 (pair 122624/122625 stayed visible to everyone
+# else, Gate 3 rescan): a future run of this workflow MUST be followed
+# by a separate sequential read-only verify job on a different account
+# checking every sent id absent cross-account (pattern:
+# residue-cleanup.yml verify job). Bot job: get_me only.
 #
 # Manual dispatch ONLY (no schedule, no repository_dispatch). Real
 # sends happen only when confirm input is exactly SEND-TEST.

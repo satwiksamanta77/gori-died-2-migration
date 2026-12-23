@@ -353,7 +353,10 @@ async function dispatchWave(env, opts) {
 // UI reaches this Worker through the ssc-api proxy, which presents
 // this secret server-side. A browser never holds it.
 function requireAdmin(request, env) {
-  const presented = request.headers.get("x-admin-secret") || "";
+  // ssc-api proxy presents x-admin-proxy-secret (live contract);
+  // x-admin-secret kept as alias. Same ADMIN_PROXY_SECRET binding.
+  const presented = request.headers.get("x-admin-secret")
+    || request.headers.get("x-admin-proxy-secret") || "";
   const expected = env.ADMIN_PROXY_SECRET || "";
   if (!expected || !constantTimeEqual(presented, expected)) {
     throw new DispatchError("unauthorized", 401, "admin auth required");

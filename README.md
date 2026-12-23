@@ -32,9 +32,17 @@ GitHub Actions migrate workflow (5 shard jobs, one session each)
 - `.github/workflows/session-test.yml` — manual-only session proof:
   sequential (max-parallel 1), each account sends 1 marked text +
   1 small file to the destination Backup topic, verifies, deletes,
-  verifies gone. Bot job is get_me only. Requires confirm input
-  `SEND-TEST`.
+  verifies gone **as the sender only** (that check proved nothing for
+  shard 0 — its pair stayed visible to everyone else; a separate
+  cross-account verify job is required). Bot job is get_me only.
+  Requires confirm input `SEND-TEST`.
 - `session_test.py` — the per-account test (dry-run by default).
+- `.github/workflows/residue-cleanup.yml` + `residue_cleanup.py` —
+  one-off manual cleanup of the shard-0 session-test residue
+  (dest Backup topic 4119, messages 122624+122625): shared account
+  deletes (revoke), shard 2 verifies gone cross-account, sequential,
+  each job only its own session. Requires confirm input
+  `DELETE-RESIDUE`. Scope is hardcoded; delete after use.
 - `cloudflare/` — panel/cron Worker sources (deployed separately,
   schedules stay paused until unfreeze).
 - `turso/` — migration SQL, **not applied** by pushing this repo.

@@ -76,7 +76,9 @@ class FakePipeline:
                 results.append({"type": "error",
                                 "error": {"message": str(e)}})
         if self.baton is None and any(
-                r["type"] == "execute" for r in payload["requests"]):
+                r["type"] == "execute" for r in payload["requests"]) \
+                and not any(r["type"] == "close"
+                            for r in payload["requests"]):
             self.session_seq += 1
             self.baton = f"baton-{self.session_seq}"
         return 200, {"baton": self.baton, "base_url": None,

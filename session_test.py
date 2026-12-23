@@ -8,7 +8,20 @@ exclusive enough to use, without touching any course topic:
   -> send ONE marked text + ONE small marked file to the destination
      Backup topic (4119, empty, not a course topic)
   -> verify both exist -> delete both (revoke) -> verify both gone
-  -> disconnect cleanly.
+     AS THE SENDER -> disconnect cleanly.
+
+Delete-verify scope (lesson, Gate 3 rescan 2026-12-23): the verify-gone
+step above reads through the SENDER's own account. That proved nothing
+for shard 0: its pair (122624/122625) was "deleted verified" yet still
+existed for every other account -- the delete had removed it for the
+sender only. A single-account job can never prove "gone for everyone",
+and putting a second session in the same job would break session
+isolation. So `deleted_verified` here means SENDER-ONLY, the result
+carries `cross_account_verified: False`, and any future session-test
+run MUST be followed by a separate sequential read-only verify job on
+a DIFFERENT account (own session secret) checking the sent ids absent
+-- see residue_cleanup.py --mode verify for the pattern. Do not report
+test messages "deleted + verified gone" without that cross-check.
 
 Safety:
   * Dry-run is the DEFAULT: prints the plan, reads no env, no network.
@@ -85,7 +98,12 @@ async def run_account_test(client, *, shard, run_id, source_id, dest_id,
     mark = marker(shard, run_id)
     sent: list[int] = []
     result = {"shard": shard, "marker": mark, "pass": False,
-              "sent_ids": sent, "deleted_verified": False}
+              "sent_ids": sent, "deleted_verified": False,
+              # Sender-view only (see module docstring): a different
+              # account must re-check these ids absent before anyone
+              # claims the test messages are gone for everyone.
+              "deleted_verified_scope": "sender_only",
+              "cross_account_verified": False}
     try:
         force_dc_port_80(client)
         await client.connect()
@@ -125,13 +143,18 @@ async def run_account_test(client, *, shard, run_id, source_id, dest_id,
         emit(env, event="file_verified", shard=shard, id=file_msg.id)
 
         await client.delete_messages(dest, list(sent), revoke=True)
+        # Sender-view check ONLY: shard 0 passed exactly this while its
+        # pair still existed for everyone else. Cross-account verify
+        # (separate job, different session) is required -- see docstring.
         remaining = [i for i in sent if await _exists(client, dest, i)]
         if remaining:
             raise RuntimeError(f"messages still present after delete: "
                                f"{remaining}")
         result["deleted_verified"] = True
         result["pass"] = True
-        emit(env, event="deleted_verified", shard=shard, ids=list(sent))
+        emit(env, event="deleted_verified_sender_only", shard=shard,
+             ids=list(sent), cross_account_verified=False,
+             warning="different account must re-check ids absent")
     except Exception as exc:  # noqa: BLE001 - report exact failure
         result["error"] = scrub(f"{type(exc).__name__}: {exc}", env)
         emit(env, event="failure", shard=shard, error=result["error"])

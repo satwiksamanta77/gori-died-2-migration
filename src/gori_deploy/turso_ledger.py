@@ -1,11 +1,9 @@
 """Turso/libSQL deploy ledger for the Gori died fixed system.
 
-LOCAL CODE ONLY. Nothing here has run against live Turso. Before the
-first live write the runbook still requires, on a SCRATCH Turso DB:
-insert-then-throw inside ``run_transaction`` leaves zero rows and an
-unchanged cursor, kill-mid-bulk is all-or-nothing, and baton session
-behaviour (below) matches this client's assumptions. Until that proof
-exists, treat atomicity as designed, not proven.
+Atomicity and transport resilience were proven live on scratch Turso
+DBs (Gate 2 semantics 2026-12-23; Gate 1 client fix re-proof, see
+../../docs/TURSOCLIENT-FIX-2026-12-23.md). Prod migration is a
+separate gated step; nothing here writes prod by itself.
 
 Atomicity, exactly
 ------------------
@@ -26,18 +24,35 @@ chunked at 50 with no BEGIN/COMMIT. If the process dies mid-unit the
 session close / baton expiry must roll the transaction back server
 side; that is part of the scratch-DB proof still owed.
 
-Retry: ``run_transaction(fn)`` retries the WHOLE unit, bounded, only
-on busy/locked errors (``database is locked`` / ``SQLITE_BUSY``).
-``fn`` must therefore be safe to re-run from scratch; every
-``TursoLedger`` mutation is (it re-reads fencing/cursor state inside
-the new transaction, settles via conflict-guarded upserts, and counts
-only rows the successful attempt settled). A busy error surfacing at
-COMMIT is ambiguous (the commit may have landed); re-running is safe
-for these operations for the same reasons, and a re-claim simply
-mints a newer fencing token that invalidates the ambiguous one.
-Non-busy errors are never retried. Single-statement CAS operations
-(claim, heartbeat, release, dispatch) are one UPDATE ... RETURNING,
-atomic without an explicit transaction.
+Retry (the live pipeline drops ~15-20% of requests AMBIGUOUSLY --
+statement executed, response lost -- and baton streams die with
+``404 stream not found`` / idle-transaction rollback; Gate 2):
+  * Idempotent statements (reads, PRAGMA, CREATE/DROP ... IF
+    [NOT] EXISTS, INSERT OR IGNORE, ON CONFLICT DO NOTHING, ALTER
+    ADD COLUMN, DELETE by predicate, plus caller-asserted absolute
+    updates) retry at statement level, bounded. An already-applied
+    error on retry (duplicate column / already exists) is success.
+  * Non-idempotent statements are NEVER blind-retried: an ambiguous
+    drop raises ``TursoError(ambiguous=True)`` after exactly one send.
+  * ``run_transaction(fn)`` retries the WHOLE unit, bounded, on
+    busy/locked, transport drops, stream-not-found and idle-rollback.
+    ``fn`` must be safe to re-run from scratch; every ``TursoLedger``
+    mutation is (it re-reads fencing/cursor state inside the new
+    transaction and settles via conflict-guarded upserts). A drop at
+    COMMIT is ambiguous (the commit may have landed): re-running is
+    safe for these operations, though settle counters may then report
+    the replay as duplicates and attempt/park counters may count the
+    landed attempt twice -- bounded counter inflation, never a
+    duplicate row or a rewound cursor.
+  * Single-statement CAS operations (claim, dispatch acquire,
+    set_dest_mapping) reconcile by re-read after an ambiguous drop:
+    if the row shows this caller's exact lease/holder/dest, the CAS
+    landed and its fencing token is recovered from the row; blind
+    retry would wrongly report "someone else holds it".
+  * ``apply_migration`` reruns whole on a retryable failure (every
+    step is PRAGMA/IF-NOT-EXISTS/export-gated idempotent).
+Deterministic errors (constraint, fencing, validation, auth) are
+never retried.
 
 Schema mapping (post-migration; see ../../turso/migration.sql)
 --------------------------------------------------------------
@@ -90,10 +105,14 @@ frozen-window operations and are labelled as such in migration.sql.
 from __future__ import annotations
 
 import base64
+import binascii
+import http.client
 import json
 import math
 import os
+import re
 import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -139,18 +158,75 @@ def _limit(limit, default=None):
 
 class TursoError(RuntimeError):
     """Pipeline/transport failure. Message carries server error text and
-    HTTP status only -- never the token, never bound argument values."""
+    HTTP status only -- never the token, never bound argument values.
 
-    def __init__(self, message, *, busy=False, status=None):
+    ``busy``: server asked us to back off (locked/busy/429).
+    ``ambiguous``: the statement may have executed but the outcome is
+    unknown (transport drop, 5xx, stream death at COMMIT).
+    ``retryable``: safe to retry the whole unit / idempotent statement
+    (busy, ambiguous, stream-not-found, idle-transaction rollback)."""
+
+    def __init__(self, message, *, busy=False, status=None,
+                 ambiguous=False, retryable=None):
         super().__init__(message)
         self.busy = busy
         self.status = status
+        self.ambiguous = ambiguous
+        self.retryable = (busy or ambiguous) if retryable is None \
+            else retryable
 
 
 def _is_busy(message):
     m = (message or "").lower()
     return ("busy" in m or "locked" in m or "sqlite_busy" in m
             or "database is locked" in m)
+
+
+def _is_stream_dead(message):
+    """Baton stream gone / interactive txn rolled back server-side.
+    The transaction definitely did NOT commit; whole-unit retry is
+    the only correct move (statement retry on a dead stream is not)."""
+    m = (message or "").lower()
+    return ("stream not found" in m or "idle for too long" in m
+            or "retry the transaction" in m
+            or "interactive transaction was rolled back" in m)
+
+
+def _is_already_applied(message):
+    m = (message or "").lower()
+    return "duplicate column" in m or "already exists" in m
+
+
+def _is_no_transaction(message):
+    m = (message or "").lower()
+    return ("no transaction" in m or "cannot commit" in m
+            or "cannot rollback" in m)
+
+
+_IDEMPOTENT_PREFIXES = (
+    "SELECT", "PRAGMA", "EXPLAIN",
+    "CREATE TABLE IF NOT EXISTS", "CREATE INDEX IF NOT EXISTS",
+    "CREATE UNIQUE INDEX IF NOT EXISTS",
+    "DROP TABLE IF EXISTS", "DROP INDEX IF EXISTS",
+    "INSERT OR IGNORE", "DELETE ",
+)
+
+
+def _is_idempotent_sql(sql):
+    """Conservative auto-classification for statement-level retry.
+    Anything not provably replay-safe returns False; callers that know
+    a statement is an absolute-value update pass idempotent=True.
+    UPDATE is never auto-idempotent (fencing_token+1, attempts+1 and
+    the CAS statements all live there)."""
+    norm = " ".join((sql or "").split()).upper()
+    if norm.startswith("WITH "):
+        return not re.search(r"\b(INSERT|UPDATE|DELETE)\b", norm)
+    if norm.startswith("ALTER TABLE") and "ADD COLUMN" in norm:
+        return True  # retry yields duplicate-column == applied
+    if norm.startswith("INSERT ") and "ON CONFLICT" in norm \
+            and "DO NOTHING" in norm:
+        return True
+    return norm.startswith(_IDEMPOTENT_PREFIXES)
 
 
 def encode_arg(v):
@@ -189,7 +265,15 @@ def decode_value(v):
     if t == "text":
         return v["value"]
     if t == "blob":
-        return base64.b64decode(v["base64"])
+        # Live Turso returns UNPADDED base64 (Gate 2: b"\x00\x01" ->
+        # "AAE", b64decode raised Incorrect padding). Pad to a
+        # multiple of 4; padded input is unchanged by this.
+        raw = v.get("base64") or ""
+        raw += "=" * (-len(raw) % 4)
+        try:
+            return base64.b64decode(raw)
+        except (binascii.Error, ValueError) as e:
+            raise TursoError(f"malformed blob value: {e}") from e
     raise TursoError(f"unknown pipeline value type: {t!r}")
 
 
@@ -233,15 +317,49 @@ class _Session:
         self._base_url = client.base_url
         self._closed = False
 
-    def execute(self, sql, args=()):
+    def execute(self, sql, args=(), idempotent=None):
+        return self.execute_many([(sql, args)], idempotent=idempotent)[0]
+
+    def execute_many(self, statements, idempotent=None):
+        """Several statements in ONE pipeline request on this session.
+        The live pipeline drops ~15-20% of REQUESTS and a lost baton
+        response kills the stream, so request count -- not statement
+        count -- decides a unit's survival; batching independent
+        statements is the difference between a bulk unit succeeding
+        ~7% and ~40% per attempt. Retry rule unchanged: only an
+        all-idempotent batch retries on the same baton; anything else
+        is sent exactly once and an ambiguous drop restarts the
+        whole unit. Statements execute sequentially server-side; an
+        error mid-batch raises (earlier statements are inside the
+        caller's transaction and roll back with it)."""
         if self._closed:
             raise TursoError("pipeline session already closed")
+        if idempotent is None:
+            idempotent = all(_is_idempotent_sql(sql)
+                             for sql, _args in statements)
         payload = {"baton": self._baton, "requests": [
             {"type": "execute",
-             "stmt": {"sql": sql, "args": [encode_arg(a) for a in args]}}]}
-        status, body = self._client._post(self._base_url, payload)
-        self._absorb(body)
-        return self._client._parse_execute(status, body)
+             "stmt": {"sql": sql,
+                      "args": [encode_arg(a) for a in args]}}
+            for sql, args in statements]}
+        attempt = 0
+        while True:
+            try:
+                status, body = self._client._post(self._base_url, payload)
+                self._absorb(body)
+                return self._client._parse_results(
+                    status, body, len(statements))
+            except TursoError as e:
+                if attempt and _is_already_applied(str(e)):
+                    return [ExecuteResult() for _ in statements]
+                if (not idempotent or not e.retryable
+                        or _is_stream_dead(str(e))
+                        or attempt >= self._client.max_statement_retries):
+                    raise
+                attempt += 1
+                self._client.stats["statement_retries"] += 1
+                payload["baton"] = self._baton
+                self._client._sleep(min(0.1 * (2 ** attempt), 2.0))
 
     def _absorb(self, body):
         if isinstance(body, dict):
@@ -271,10 +389,13 @@ class TursoClient:
     the token comes from env ``TURSO_DB_TOKEN`` unless passed
     explicitly by a caller that already holds it -- it is stored only
     to build the Authorization header and is never logged.
+    ``stats`` counts requests/drops/retries (no secrets, no SQL text)
+    so a proof run can report exactly what the transport did.
     """
 
     def __init__(self, base_url=None, token=None, http_post=None,
-                 timeout=30.0, max_txn_retries=3, sleep=time.sleep):
+                 timeout=30.0, max_txn_retries=20,
+                 max_statement_retries=10, sleep=time.sleep):
         base_url = base_url or os.environ.get("TURSO_URL", "")
         if not base_url:
             raise ValueError("TURSO_URL not set (env name only; no value logged)")
@@ -286,92 +407,193 @@ class TursoClient:
                 "TURSO_DB_TOKEN not set (env name only; no value logged)")
         self._http_post = http_post
         self.timeout = timeout
-        if isinstance(max_txn_retries, bool) or not isinstance(
-                max_txn_retries, int) or not 0 <= max_txn_retries <= 10:
-            raise ValueError("max_txn_retries must be an int in 0..10")
+        for name, v, hi in (("max_txn_retries", max_txn_retries, 30),
+                            ("max_statement_retries",
+                             max_statement_retries, 30)):
+            if isinstance(v, bool) or not isinstance(v, int) \
+                    or not 0 <= v <= hi:
+                raise ValueError(f"{name} must be an int in 0..{hi}")
         self.max_txn_retries = max_txn_retries
+        self.max_statement_retries = max_statement_retries
         self._sleep = sleep
+        self.stats = {"requests": 0, "transport_drops": 0,
+                      "stream_errors": 0, "statement_retries": 0,
+                      "txn_retries": 0}
 
     def __repr__(self):
         return f"TursoClient(base_url={self.base_url!r}, token=<redacted>)"
 
     def _post(self, base_url, payload):
+        """One pipeline POST via urllib (honours env egress proxies;
+        a raw keep-alive http.client connection bypassed the VM proxy
+        and failed TLS -- batching, not connection reuse, is the
+        request-count fix). Transport failures become
+        TursoError(ambiguous=True, retryable=True): the request may
+        have executed, the response is simply unknown."""
         url = f"{base_url}/v2/pipeline"
         headers = {"Authorization": f"Bearer {self._token}"}
-        if self._http_post is not None:
-            return self._http_post(url, headers, payload)
-        return _urllib_post(url, headers, payload, self.timeout)
+        self.stats["requests"] += 1
+        try:
+            if self._http_post is not None:
+                return self._http_post(url, headers, payload)
+            return _urllib_post(url, headers, payload, self.timeout)
+        except TursoError:
+            raise
+        except (OSError, http.client.HTTPException,
+                json.JSONDecodeError) as e:
+            # RemoteDisconnected / URLError / timeout / truncated body.
+            self.stats["transport_drops"] += 1
+            raise TursoError(
+                f"pipeline transport drop: {type(e).__name__}",
+                ambiguous=True, retryable=True) from e
 
     @staticmethod
     def _parse_execute(status, body):
+        return TursoClient._parse_results(status, body, 1)[0]
+
+    @staticmethod
+    def _parse_results(status, body, count):
         if status != 200 or not isinstance(body, dict):
             msg = ""
             if isinstance(body, dict):
                 msg = str(body.get("error") or body.get("message") or "")[:300]
-            raise TursoError(f"pipeline HTTP {status}: {msg}",
-                             busy=_is_busy(msg), status=status)
+            stream_dead = _is_stream_dead(msg)
+            ambiguous = status >= 500 or status == 429 or stream_dead
+            raise TursoError(
+                f"pipeline HTTP {status}: {msg}",
+                busy=_is_busy(msg) or status == 429, status=status,
+                ambiguous=ambiguous,
+                retryable=ambiguous or _is_busy(msg))
         results = body.get("results") or []
-        if not results:
-            raise TursoError("pipeline response had no results")
-        first = results[0]
-        if first.get("type") == "error":
-            msg = str((first.get("error") or {}).get("message", ""))[:500]
-            raise TursoError(f"pipeline execute error: {msg}",
-                             busy=_is_busy(msg))
-        result = ((first.get("response") or {}).get("result") or {})
-        cols = [c.get("name") for c in result.get("cols") or []]
-        rows = [dict(zip(cols, (decode_value(v) for v in row)))
-                for row in result.get("rows") or []]
-        rowid = result.get("last_insert_rowid")
-        return ExecuteResult(
-            rows=rows,
-            rows_written=int(result.get("affected_row_count") or 0),
-            last_insert_rowid=int(rowid) if rowid is not None else None)
+        if len(results) < count:
+            raise TursoError("pipeline response had too few results",
+                             ambiguous=True, retryable=True)
+        out = []
+        for first in results[:count]:
+            if first.get("type") == "error":
+                msg = str((first.get("error") or {}).get(
+                    "message", ""))[:500]
+                stream_dead = _is_stream_dead(msg)
+                raise TursoError(
+                    f"pipeline execute error: {msg}",
+                    busy=_is_busy(msg), ambiguous=stream_dead,
+                    retryable=_is_busy(msg) or stream_dead)
+            result = ((first.get("response") or {}).get("result") or {})
+            cols = [c.get("name") for c in result.get("cols") or []]
+            rows = [dict(zip(cols, (decode_value(v) for v in row)))
+                    for row in result.get("rows") or []]
+            rowid = result.get("last_insert_rowid")
+            out.append(ExecuteResult(
+                rows=rows,
+                rows_written=int(result.get("affected_row_count") or 0),
+                last_insert_rowid=(int(rowid)
+                                   if rowid is not None else None)))
+        return out
 
-    def execute(self, sql, args=()):
-        """One statement, its own short-lived session (autocommit).
-        Returns ExecuteResult(rows=[dict, ...], rows_written=n)."""
-        session = _Session(self)
-        try:
-            return session.execute(sql, args)
-        finally:
-            session.close()
+    def execute(self, sql, args=(), idempotent=None):
+        """One autocommit statement (execute+close in ONE pipeline
+        request). Idempotent statements retry bounded after ambiguous
+        drops, each attempt a fresh session; already-applied on retry
+        is success. Non-idempotent statements are sent exactly once
+        and an ambiguous drop raises TursoError(ambiguous=True) for
+        the caller to reconcile. Returns ExecuteResult."""
+        if idempotent is None:
+            idempotent = _is_idempotent_sql(sql)
+        payload = {"baton": None, "requests": [
+            {"type": "execute",
+             "stmt": {"sql": sql, "args": [encode_arg(a) for a in args]}},
+            {"type": "close"}]}
+        attempt = 0
+        while True:
+            try:
+                status, body = self._post(self.base_url, payload)
+                return self._parse_execute(status, body)
+            except TursoError as e:
+                if attempt and _is_already_applied(str(e)):
+                    return ExecuteResult()
+                if (not idempotent or not e.retryable
+                        or attempt >= self.max_statement_retries):
+                    raise
+                attempt += 1
+                self.stats["statement_retries"] += 1
+                self._sleep(min(0.1 * (2 ** attempt), 2.0))
+
+    def open_session(self):
+        """A session with BEGIN IMMEDIATE already executed. BEGIN
+        establishment retries internally on fresh sessions: the unit
+        body has not run yet, so an ambiguous BEGIN drop (orphan
+        stream may hold the write lock until server idle-rollback;
+        the next BEGIN queues behind it) is safe to retry here
+        instead of consuming a whole-unit attempt."""
+        attempt = 0
+        while True:
+            session = _Session(self)
+            try:
+                session.execute("BEGIN IMMEDIATE", idempotent=False)
+                return session
+            except TursoError as e:
+                session.close()
+                if not e.retryable \
+                        or attempt >= self.max_statement_retries:
+                    raise
+                attempt += 1
+                self.stats["statement_retries"] += 1
+                self._sleep(min(0.25 * (2 ** attempt), 5.0))
 
     @contextmanager
     def transaction(self):
         """Interactive transaction context: BEGIN IMMEDIATE ... COMMIT,
-        ROLLBACK on error, session closed either way. No retry here --
-        a context body cannot be re-run; use run_transaction for the
-        bounded busy/locked whole-unit retry."""
-        session = _Session(self)
+        ROLLBACK on error, session closed either way. No whole-unit
+        retry here -- a context body cannot be re-run; use
+        run_transaction for that. A COMMIT whose response is lost is
+        re-sent on the same session: success or no-transaction means
+        it landed; stream death raises ambiguous for the caller."""
+        session = self.open_session()
         try:
-            session.execute("BEGIN IMMEDIATE")
             try:
                 yield session
             except BaseException:
                 try:
-                    session.execute("ROLLBACK")
+                    session.execute("ROLLBACK", idempotent=False)
                 except Exception:
                     pass  # close/expiry rolls back server-side
                 raise
-            session.execute("COMMIT")
+            try:
+                session.execute("COMMIT", idempotent=False)
+            except TursoError as e:
+                if not e.ambiguous:
+                    raise
+                # Commit may have landed. Re-send on the same baton:
+                # if it lands now, or the server says no transaction
+                # is active, the unit is committed. Anything else
+                # (stream dead) stays ambiguous -> whole-unit retry.
+                try:
+                    session.execute("COMMIT", idempotent=False)
+                except TursoError as e2:
+                    if not _is_no_transaction(str(e2)):
+                        raise e from e2
         finally:
             session.close()
 
     def run_transaction(self, fn: Callable):
         """Run ``fn(session)`` in one transaction; on busy/locked,
-        retry the WHOLE unit up to max_txn_retries times with short
-        backoff. Any other error propagates after rollback."""
+        transport drop, stream-not-found or idle-rollback, retry the
+        WHOLE unit up to max_txn_retries times with backoff. ``fn``
+        must be safe to re-run from scratch (every TursoLedger unit
+        is). Deterministic errors propagate after rollback."""
         attempt = 0
         while True:
             try:
                 with self.transaction() as session:
                     return fn(session)
             except TursoError as e:
-                if not e.busy or attempt >= self.max_txn_retries:
+                if _is_stream_dead(str(e)):
+                    self.stats["stream_errors"] += 1
+                if not e.retryable or attempt >= self.max_txn_retries:
                     raise
                 attempt += 1
-                self._sleep(min(0.05 * (2 ** attempt), 1.0))
+                self.stats["txn_retries"] += 1
+                self._sleep(min(0.25 * (2 ** attempt), 5.0))
 
 
 # --------------------------------------------------------------------------
@@ -456,26 +678,50 @@ class TursoLedger:
             self.client.execute(
                 "INSERT INTO meta(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, str(epoch)))
+                (key, str(epoch)), idempotent=True)
 
     def set_dest_mapping(self, topic_root, dest_topic_id, dest_title=""):
         """First writer wins (conditional UPDATE); a loser re-reads the
         winner. False also when dest already maps to another topic
-        (partial unique index on new_topic_id, once created)."""
+        (partial unique index on new_topic_id, once created). An
+        ambiguous drop reconciles by re-read: dest == ours means the
+        UPDATE landed (blind retry would report False)."""
         _pos_int("topic_root", topic_root)
         _pos_int("dest_topic_id", dest_topic_id)
         if not isinstance(dest_title, str):
             raise ValueError("dest_title must be str")
-        try:
-            r = self.client.execute(
-                "UPDATE topics SET new_topic_id=?, dest_title=? "
-                "WHERE old_root=? AND new_topic_id IS NULL",
-                (dest_topic_id, dest_title, topic_root))
-        except TursoError as e:
-            if "unique" in str(e).lower() or "constraint" in str(e).lower():
-                return False
-            raise
-        return r.rows_written == 1
+        saw_ambiguous = False
+        for _attempt in range(10):
+            try:
+                r = self.client.execute(
+                    "UPDATE topics SET new_topic_id=?, dest_title=? "
+                    "WHERE old_root=? AND new_topic_id IS NULL",
+                    (dest_topic_id, dest_title, topic_root),
+                    idempotent=False)
+            except TursoError as e:
+                if "unique" in str(e).lower() \
+                        or "constraint" in str(e).lower():
+                    return False
+                if e.busy and not e.ambiguous:
+                    self.client._sleep(0.25)  # not landed; CAS again
+                    continue
+                if not e.ambiguous:
+                    raise
+                saw_ambiguous = True
+                t = self.topic(topic_root)
+                if t and t["dest_topic_id"] == dest_topic_id:
+                    return True
+                if t and t["dest_topic_id"] is not None:
+                    return False
+                continue  # not landed; CAS again
+            if r.rows_written == 1:
+                return True
+            if saw_ambiguous:
+                t = self.topic(topic_root)
+                return bool(t and t["dest_topic_id"] == dest_topic_id)
+            return False
+        raise TursoError("set_dest_mapping: ambiguous after retries",
+                         ambiguous=True, retryable=True)
 
     def topic_create_intent(self, topic_root, title, random_id):
         _pos_int("topic_root", topic_root)
@@ -511,20 +757,53 @@ class TursoLedger:
         now = time.time() if now is None else _finite("now", now)
         # One atomic CAS: allowed (closed, not skipped), not quarantined,
         # lease free/expired/legacy-NULL. Fencing token increments per
-        # claim, invalidating every earlier holder.
-        row = self.client.execute(
-            "UPDATE topics SET claimed_by=?, claimed_at=?, "
-            "fencing_token=fencing_token+1, lease_expires_at=?, "
-            "status='claimed' "
-            "WHERE old_root=? AND closed=1 AND skip=0 "
-            "AND COALESCE(status, 'open') != 'quarantined' "
-            "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
-            "RETURNING fencing_token, lease_expires_at",
-            (worker_id, now, now + lease_seconds, topic_root, now)).one()
-        if row is None:
-            return None
-        return Claim(topic_root, worker_id, row["fencing_token"],
-                     row["lease_expires_at"])
+        # claim, invalidating every earlier holder. The CAS is NOT
+        # blind-retried (fencing_token+1, and a retry after a landed
+        # claim returns no row): an ambiguous drop reconciles by
+        # re-read -- claimed_by/claimed_at/lease exactly ours means
+        # we hold it and the fencing token is recovered from the row.
+        expires = now + lease_seconds
+        saw_ambiguous = False
+        for _attempt in range(10):
+            try:
+                row = self.client.execute(
+                    "UPDATE topics SET claimed_by=?, claimed_at=?, "
+                    "fencing_token=fencing_token+1, lease_expires_at=?, "
+                    "status='claimed' "
+                    "WHERE old_root=? AND closed=1 AND skip=0 "
+                    "AND COALESCE(status, 'open') != 'quarantined' "
+                    "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
+                    "RETURNING fencing_token, lease_expires_at",
+                    (worker_id, now, expires, topic_root, now),
+                    idempotent=False).one()
+            except TursoError as e:
+                if e.busy and not e.ambiguous:
+                    self.client._sleep(0.25)  # not landed; CAS again
+                    continue
+                if not e.ambiguous:
+                    raise
+                saw_ambiguous = True
+                row = None
+            if row is not None:
+                return Claim(topic_root, worker_id, row["fencing_token"],
+                             row["lease_expires_at"])
+            if not saw_ambiguous:
+                return None  # clean CAS loss: held / not claimable
+            t = self.topic(topic_root)
+            if (t and t["claimed_by"] == worker_id
+                    and t["claimed_at"] is not None
+                    and abs(t["claimed_at"] - now) < 1e-6
+                    and t["lease_expires_at"] is not None
+                    and abs(t["lease_expires_at"] - expires) < 1e-6):
+                return Claim(topic_root, worker_id, t["fencing_token"],
+                             t["lease_expires_at"])
+            if (t and t["lease_expires_at"] is not None
+                    and t["lease_expires_at"] > now
+                    and t["claimed_by"] != worker_id):
+                return None  # a rival holds it
+            # Not landed (or our lease already superseded): CAS again.
+        raise TursoError("claim: ambiguous after retries",
+                         ambiguous=True, retryable=True)
 
     def heartbeat(self, claim, lease_seconds, now=None):
         """Renew only if still owner AND lease unexpired: an expired
@@ -533,12 +812,13 @@ class TursoLedger:
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be > 0")
         now = time.time() if now is None else _finite("now", now)
+        # Absolute lease value + owner/token guard: replay-safe.
         r = self.client.execute(
             "UPDATE topics SET lease_expires_at=? "
             "WHERE old_root=? AND claimed_by=? AND fencing_token=? "
             "AND lease_expires_at > ?",
             (now + lease_seconds, claim.topic_root, claim.worker_id,
-             claim.fencing_token, now))
+             claim.fencing_token, now), idempotent=True)
         return r.rows_written == 1
 
     def release(self, claim, flush_confirmed, now=None):
@@ -551,13 +831,14 @@ class TursoLedger:
                 "WHERE old_root=? AND claimed_by=? AND fencing_token=? "
                 "AND lease_expires_at > ?",
                 (claim.topic_root, claim.worker_id, claim.fencing_token,
-                 now))
+                 now), idempotent=True)
             return False
         r = self.client.execute(
             "UPDATE topics SET claimed_by=NULL, lease_expires_at=NULL, "
             "status='open' WHERE old_root=? AND claimed_by=? "
             "AND fencing_token=?",
-            (claim.topic_root, claim.worker_id, claim.fencing_token))
+            (claim.topic_root, claim.worker_id, claim.fencing_token),
+            idempotent=True)
         return r.rows_written == 1
 
     # -- intent / single-row state -------------------------------------------
@@ -587,7 +868,8 @@ class TursoLedger:
                 (msg.topic_root, msg.old_msg_id, msg.idempotency_key,
                  msg.fingerprint, claim.worker_id, claim.fencing_token,
                  msg.file_name, msg.size, msg.caption,
-                 getattr(msg, "media_kind", ""), now)).one()
+                 getattr(msg, "media_kind", ""), now),
+                idempotent=True).one()
             check = row or s.execute(
                 f"SELECT {_UPLOAD_COLS} FROM uploads "
                 "WHERE topic_root=? AND old_msg_id=?",
@@ -659,12 +941,17 @@ class TursoLedger:
                 "AND old_msg_id=? "
                 "AND status NOT IN ('done', 'dead', 'skipped')",
                 (str(reason)[:500], retry_after, now,
-                 msg.topic_root, msg.old_msg_id))
+                 msg.topic_root, msg.old_msg_id), idempotent=True)
+            # park_count increments only when the park target/reason
+            # changes, so an ambiguous-drop replay cannot double-count.
             s.execute(
-                "UPDATE topics SET park_old_msg_id=?, park_reason=?, "
-                "retry_after=?, park_count=park_count+1 WHERE old_root=?",
-                (msg.old_msg_id, str(reason)[:500], retry_after,
-                 claim.topic_root))
+                "UPDATE topics SET park_count=park_count + CASE WHEN "
+                "park_old_msg_id IS NOT ? OR park_reason != ? "
+                "THEN 1 ELSE 0 END, park_old_msg_id=?, park_reason=?, "
+                "retry_after=? WHERE old_root=?",
+                (msg.old_msg_id, str(reason)[:500], msg.old_msg_id,
+                 str(reason)[:500], retry_after, claim.topic_root),
+                idempotent=True)
         return self.client.run_transaction(unit)
 
     # -- manifest / head-of-line ---------------------------------------------
@@ -768,7 +1055,7 @@ class TursoLedger:
                 (topic_root, head)).one()["p"]
         s.execute(
             "UPDATE topics SET cursor=MIN(COALESCE(cursor, 0), ?) "
-            "WHERE old_root=?", (prefix, topic_root))
+            "WHERE old_root=?", (prefix, topic_root), idempotent=True)
         return prefix
 
     # -- light reads -----------------------------------------------------------
@@ -798,12 +1085,20 @@ class TursoLedger:
     # -- confirm / bulk ---------------------------------------------------------
     def confirm(self, claim, msg, new_msg_id, status="done",
                 placeholder=False, now=None):
-        """Settle one row + advance cursor, one transaction. True only
-        if this call settled it; idempotent replay returns False."""
-        return self.bulk_apply(claim, [{
+        """Settle one row + advance cursor, one transaction. True if
+        the row is settled with exactly this new_msg_id/status after
+        the call -- including when an ambiguous COMMIT landed and the
+        whole-unit retry reported it as a duplicate (settled=0);
+        False when a different copy already settled the row."""
+        result = self.bulk_apply(claim, [{
             "msg": msg, "new_msg_id": new_msg_id, "status": status,
             "placeholder": placeholder, "cursor": msg.old_msg_id}],
-            now=now)["settled"] == 1
+            now=now)
+        if result["settled"] == 1:
+            return True
+        row = self.upload(msg.topic_root, msg.old_msg_id)
+        return bool(row and row["status"] == status
+                    and row["new_msg_id"] == new_msg_id)
 
     def bulk_apply(self, claim, items: Iterable[dict], now=None):
         """Atomic ledger+cursor: all items or none, fencing checked
@@ -859,34 +1154,51 @@ class TursoLedger:
         now = time.time() if now is None else _finite("now", now)
 
         def unit(s):
-            t = self._assert_fencing(s, claim, now)
+            # Batched pipeline requests (see _Session.execute_many):
+            # fencing + identity probes in ONE request, upsert chunks
+            # in ONE, holes/prefix/cursor in ONE. Request count is
+            # what the dropping transport kills.
+            old_ids = sorted({it["msg"].old_msg_id for it in items})
+            new_ids = sorted({it["new_msg_id"] for it in items})
+            om = ",".join("?" * len(old_ids)) or "NULL"
+            nm = ",".join("?" * len(new_ids)) or "NULL"
+            reads = s.execute_many([
+                (f"SELECT {_TOPIC_COLS} FROM topics WHERE old_root=?",
+                 (claim.topic_root,)),
+                ("SELECT old_msg_id, fingerprint, new_msg_id, status "
+                 f"FROM uploads WHERE topic_root=? "
+                 f"AND old_msg_id IN ({om})",
+                 (claim.topic_root, *old_ids)),
+                ("SELECT old_msg_id, new_msg_id FROM uploads "
+                 f"WHERE topic_root=? AND new_msg_id IN ({nm})",
+                 (claim.topic_root, *new_ids)),
+                ("SELECT 1 AS x FROM source_manifest "
+                 "WHERE topic_root=? LIMIT 1", (claim.topic_root,)),
+                ("SELECT old_msg_id FROM source_manifest "
+                 f"WHERE topic_root=? AND old_msg_id IN ({om})",
+                 (claim.topic_root, *old_ids)),
+            ])
+            t = reads[0].one()
+            if (not t or t["claimed_by"] != claim.worker_id
+                    or t["fencing_token"] != claim.fencing_token
+                    or not t["lease_expires_at"]
+                    or t["lease_expires_at"] <= now):
+                raise FencingError(
+                    f"stale claim topic={claim.topic_root} "
+                    f"worker={claim.worker_id} token={claim.fencing_token}")
             if t["top_msg"]:
                 for it in items:
                     if it.get("cursor", it["msg"].old_msg_id) > t["top_msg"]:
                         raise ValueError("cursor beyond top_msg seals the topic")
-            has_manifest = None
+            has_manifest = reads[3].one() if items else None
             if items:
-                old_ids = sorted({it["msg"].old_msg_id for it in items})
-                new_ids = sorted({it["new_msg_id"] for it in items})
-                om = ",".join("?" * len(old_ids))
-                nm = ",".join("?" * len(new_ids))
                 by_old = {}
-                for r in s.execute(
-                        "SELECT old_msg_id, fingerprint, new_msg_id, status "
-                        f"FROM uploads WHERE topic_root=? "
-                        f"AND old_msg_id IN ({om})",
-                        (claim.topic_root, *old_ids)).rows:
+                for r in reads[1].rows:
                     by_old.setdefault(r["old_msg_id"], []).append(r)
                 # F4: one dest copy, one source row IN THIS TOPIC. A
                 # new_msg_id already owned by another old_msg_id here
                 # can never settle this row; same-row replay is fine.
-                # (Reference ledger also checks cross-topic; the unique
-                # index and legacy shared rows are per-topic, so this
-                # layer enforces the per-topic rule -- see report.)
-                for r in s.execute(
-                        "SELECT old_msg_id, new_msg_id FROM uploads "
-                        f"WHERE topic_root=? AND new_msg_id IN ({nm})",
-                        (claim.topic_root, *new_ids)).rows:
+                for r in reads[2].rows:
                     if r["old_msg_id"] not in seen_old or \
                             seen_new.get(r["new_msg_id"]) != r["old_msg_id"]:
                         raise ValueError(
@@ -901,21 +1213,14 @@ class TursoLedger:
                                 f"bulk conflict "
                                 f"old_msg_id={it['msg'].old_msg_id}: ledger "
                                 "fingerprint differs from source; park")
-                has_manifest = s.execute(
-                    "SELECT 1 AS x FROM source_manifest "
-                    "WHERE topic_root=? LIMIT 1",
-                    (claim.topic_root,)).one()
                 if has_manifest:
-                    in_manifest = {r["old_msg_id"] for r in s.execute(
-                        "SELECT old_msg_id FROM source_manifest "
-                        f"WHERE topic_root=? AND old_msg_id IN ({om})",
-                        (claim.topic_root, *old_ids)).rows}
+                    in_manifest = {r["old_msg_id"] for r in reads[4].rows}
                     outside = [i for i in old_ids if i not in in_manifest]
                     if outside:
                         raise HeadOfLineError(
                             f"bulk items {outside} not in registered "
                             "manifest; park, do not settle unknown")
-            settled = 0
+            upserts = []
             for i in range(0, len(items), UPSERT_ROWS_PER_STATEMENT):
                 chunk = items[i:i + UPSERT_ROWS_PER_STATEMENT]
                 values = ", ".join(
@@ -932,7 +1237,7 @@ class TursoLedger:
                              getattr(m, "media_kind", ""), now]
                 # Settled rows match neither branch (WHERE false) and
                 # are never overwritten; RETURNING counts real settles.
-                settled += len(s.execute(
+                upserts.append((
                     "INSERT INTO uploads (topic_root, old_msg_id, "
                     "idempotency_key, fingerprint, status, new_msg_id, "
                     "placeholder, worker_id, fencing_token, file_name, "
@@ -946,45 +1251,57 @@ class TursoLedger:
                     "fencing_token=excluded.fencing_token, "
                     "updated_at=excluded.updated_at "
                     "WHERE uploads.status NOT IN ('done', 'dead', 'skipped') "
-                    "RETURNING old_msg_id", tuple(args)).rows)
+                    "RETURNING old_msg_id", tuple(args)))
+            settled = 0
+            if upserts:
+                settled = sum(len(r.rows)
+                              for r in s.execute_many(upserts))
             applied_cursor = None
             if has_manifest:
                 furthest = max(it["msg"].old_msg_id for it in items)
-                holes = [r["old_msg_id"] for r in s.execute(
-                    "SELECT m.old_msg_id FROM source_manifest m "
-                    "WHERE m.topic_root=? AND m.old_msg_id > ? "
-                    f"AND m.old_msg_id < ? AND {self._settled_exists()} "
-                    "ORDER BY m.old_msg_id LIMIT 21",
-                    (claim.topic_root, t["cursor"], furthest)).rows]
+                # Settled-prefix computed in SQL so holes + prefix +
+                # cursor + park-clear ride ONE request; a holes
+                # refusal raises and the whole batch rolls back.
+                prefix_sql = (
+                    "(SELECT COALESCE(MAX(old_msg_id), 0) "
+                    "FROM source_manifest WHERE topic_root=? "
+                    "AND old_msg_id < COALESCE((SELECT MIN(m.old_msg_id) "
+                    "FROM source_manifest m WHERE m.topic_root=? "
+                    f"AND m.old_msg_id > ? AND {self._settled_exists()}), "
+                    f"{INT64_MAX}))")
+                prefix_args = (claim.topic_root, claim.topic_root,
+                               furthest)
+                tail = s.execute_many([
+                    ("SELECT m.old_msg_id FROM source_manifest m "
+                     "WHERE m.topic_root=? AND m.old_msg_id > ? "
+                     f"AND m.old_msg_id < ? AND {self._settled_exists()} "
+                     "ORDER BY m.old_msg_id LIMIT 21",
+                     (claim.topic_root, t["cursor"], furthest)),
+                    (f"SELECT {prefix_sql} AS p", prefix_args),
+                    ("UPDATE topics SET cursor=MAX(COALESCE(cursor, 0), "
+                     f"{prefix_sql}) WHERE old_root=?",
+                     (*prefix_args, claim.topic_root)),
+                    ("UPDATE topics SET park_old_msg_id=NULL, "
+                     "park_reason='', retry_after=NULL WHERE old_root=? "
+                     "AND NOT EXISTS (SELECT 1 FROM source_manifest m "
+                     "WHERE m.topic_root=? AND "
+                     f"{self._settled_exists()})",
+                     (claim.topic_root, claim.topic_root)),
+                ], idempotent=True)
+                holes = [r["old_msg_id"] for r in tail[0].rows]
                 if holes:
                     shown = holes[:20] + (["..."] if len(holes) > 20 else [])
                     raise HeadOfLineError(
                         f"head-of-line: cannot settle up to {furthest} "
                         f"while manifest {shown} unsettled; park, do not skip")
-                head = self._first_unsettled(s, claim.topic_root,
-                                             after=furthest)
-                if head is None:
-                    applied_cursor = s.execute(
-                        "SELECT COALESCE(MAX(old_msg_id), 0) AS p "
-                        "FROM source_manifest WHERE topic_root=?",
-                        (claim.topic_root,)).one()["p"]
-                    s.execute(
-                        "UPDATE topics SET park_old_msg_id=NULL, "
-                        "park_reason='', retry_after=NULL WHERE old_root=?",
-                        (claim.topic_root,))
-                else:
-                    applied_cursor = s.execute(
-                        "SELECT COALESCE(MAX(old_msg_id), 0) AS p "
-                        "FROM source_manifest WHERE topic_root=? "
-                        "AND old_msg_id < ?",
-                        (claim.topic_root, head)).one()["p"]
+                applied_cursor = tail[1].one()["p"]
             elif items:
                 applied_cursor = max(
                     it.get("cursor", it["msg"].old_msg_id) for it in items)
-            if applied_cursor is not None:
                 s.execute(
                     "UPDATE topics SET cursor=MAX(COALESCE(cursor, 0), ?) "
-                    "WHERE old_root=?", (applied_cursor, claim.topic_root))
+                    "WHERE old_root=?", (applied_cursor, claim.topic_root),
+                    idempotent=True)
             cursor = t["cursor"] if applied_cursor is None else max(
                 t["cursor"], applied_cursor)
             return {"settled": settled,
@@ -1019,7 +1336,8 @@ class TursoLedger:
                 "UPDATE uploads SET status='done', new_msg_id=?, "
                 "placeholder=0, updated_at=? "
                 "WHERE topic_root=? AND old_msg_id=?",
-                (real_new_msg_id, now, msg.topic_root, msg.old_msg_id))
+                (real_new_msg_id, now, msg.topic_root, msg.old_msg_id),
+                idempotent=True)
             return row["new_msg_id"]
         return self.client.run_transaction(unit)
 
@@ -1050,12 +1368,40 @@ class TursoLedger:
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be > 0")
         now = time.time() if now is None else _finite("now", now)
-        row = self.client.execute(
-            "UPDATE dispatch_lock SET holder=?, "
-            "fencing_token=fencing_token+1, expires_at=? "
-            "WHERE id=1 AND expires_at <= ? RETURNING fencing_token",
-            (holder, now + ttl_seconds, now)).one()
-        return row["fencing_token"] if row else None
+        # Same CAS-reconcile rule as claim(): ambiguous drop -> re-read;
+        # holder + exact expiry ours means the token is recovered.
+        expires = now + ttl_seconds
+        saw_ambiguous = False
+        for _attempt in range(10):
+            try:
+                row = self.client.execute(
+                    "UPDATE dispatch_lock SET holder=?, "
+                    "fencing_token=fencing_token+1, expires_at=? "
+                    "WHERE id=1 AND expires_at <= ? RETURNING fencing_token",
+                    (holder, expires, now), idempotent=False).one()
+            except TursoError as e:
+                if e.busy and not e.ambiguous:
+                    self.client._sleep(0.25)  # not landed; CAS again
+                    continue
+                if not e.ambiguous:
+                    raise
+                saw_ambiguous = True
+                row = None
+            if row is not None:
+                return row["fencing_token"]
+            if not saw_ambiguous:
+                return None
+            cur = self._one(
+                "SELECT holder, fencing_token, expires_at "
+                "FROM dispatch_lock WHERE id=1")
+            if (cur and cur["holder"] == holder
+                    and abs(cur["expires_at"] - expires) < 1e-6):
+                return cur["fencing_token"]
+            if cur and cur["expires_at"] > now \
+                    and cur["holder"] != holder:
+                return None
+        raise TursoError("acquire_dispatch: ambiguous after retries",
+                         ambiguous=True, retryable=True)
 
     def assert_dispatch(self, holder, token, now=None):
         if isinstance(token, bool) or not isinstance(token, int):
@@ -1071,7 +1417,8 @@ class TursoLedger:
     def release_dispatch(self, holder, token):
         r = self.client.execute(
             "UPDATE dispatch_lock SET holder=NULL, expires_at=0 "
-            "WHERE id=1 AND holder=? AND fencing_token=?", (holder, token))
+            "WHERE id=1 AND holder=? AND fencing_token=?", (holder, token),
+            idempotent=True)
         return r.rows_written == 1
 
     # -- pending work discovery --------------------------------------------------
@@ -1244,7 +1591,7 @@ def _delete_ids(client, ids):
     return client.run_transaction(unit) if ids else 0
 
 
-def apply_migration(client, *, approve_collapse=False,
+def _apply_migration_once(client, *, approve_collapse=False,
                     approve_shared_new=False, epoch=None, now=None):
     """Idempotent migration runner. Safe to run twice: PRAGMA-checked
     ADD COLUMNs, IF NOT EXISTS tables/indexes, and collapse steps
@@ -1360,5 +1707,55 @@ def apply_migration(client, *, approve_collapse=False,
         "UPDATE topics SET claimed_by=NULL, lease_expires_at=NULL, "
         "status='open' WHERE claimed_by IS NOT NULL "
         "AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? "
-        "AND COALESCE(status, 'open') != 'quarantined'", (now,)).rows_written
+        "AND COALESCE(status, 'open') != 'quarantined'", (now,),
+        idempotent=True).rows_written
     return report
+
+
+def _merge_migration_reports(total, part):
+    """Union a failed attempt's partial progress into the final
+    report so added_columns/collapse counts stay truthful across a
+    rerun-whole (attempt 1 may have added columns attempt 2 skips)."""
+    for col in part["added_columns"]:
+        if col not in total["added_columns"]:
+            total["added_columns"].append(col)
+    for name in part["created"]:
+        if name not in total["created"]:
+            total["created"].append(name)
+    for key in ("collapse_export", "shared_new_export"):
+        seen = {r["id"] for r in total[key]}
+        total[key] += [r for r in part[key] if r["id"] not in seen]
+    for key in ("collapsed", "shared_new_removed",
+                "stale_claims_cleared"):
+        total[key] += part[key]
+    total["blocked_indexes"] = part["blocked_indexes"]
+    return total
+
+
+def apply_migration(client, *, approve_collapse=False,
+                    approve_shared_new=False, epoch=None, now=None,
+                    max_attempts=6):
+    """apply_migration with rerun-whole on retryable transport
+    failure. Every step is idempotent (PRAGMA-checked ADD COLUMN,
+    IF NOT EXISTS, export-gated collapse that finds nothing the
+    second time), so a rerun after an ambiguous drop converges;
+    the merged report counts work from every attempt and carries
+    ``attempts``. Deterministic errors propagate immediately."""
+    total = {"added_columns": [], "created": [], "collapse_export": [],
+             "shared_new_export": [], "collapsed": 0,
+             "shared_new_removed": 0, "blocked_indexes": [],
+             "stale_claims_cleared": 0, "attempts": 0}
+    for attempt in range(1, max_attempts + 1):
+        total["attempts"] = attempt
+        try:
+            part = _apply_migration_once(
+                client, approve_collapse=approve_collapse,
+                approve_shared_new=approve_shared_new, epoch=epoch,
+                now=now)
+        except TursoError as e:
+            if not e.retryable or attempt >= max_attempts:
+                raise
+            client._sleep(min(0.5 * attempt, 3.0))
+            continue
+        return _merge_migration_reports(total, part)
+    raise AssertionError("unreachable")  # pragma: no cover

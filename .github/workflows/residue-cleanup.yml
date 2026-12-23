@@ -1,0 +1,129 @@
+# Gori died ONE-OFF residue cleanup -- separate from migrate (disabled)
+# and from session-test.
+#
+# Deletes exactly the shard-0 session-test residue in the destination
+# Backup topic (4119): messages 122624 + 122625, which the original
+# delete removed for the sender only (Gate 3 pre-pilot rescan). Scope
+# (dest chat, topic, ids, marker, expected accounts) is hardcoded in
+# residue_cleanup.py; this workflow cannot widen it.
+#
+# Two SEQUENTIAL jobs, each seeing ONLY its own session secret (one
+# session = one run at a time, never parallel -- parallel use of one
+# auth key revokes it):
+#   1. delete-residue: shared account (akaswapan, TELEGRAM_SESSION),
+#      marker+topic check, ONE delete revoke=True, verify as deleter.
+#   2. verify-cross-account: shard 2 (shvembldr07, TELEGRAM_SESSION_2),
+#      READ-ONLY: ids absent cross-account + Backup topic clean +
+#      dest newest. Runs even if job 1 fails (always()), so a failed
+#      or already-absent delete still gets the authoritative verdict.
+#
+# Manual dispatch ONLY (no schedule, no repository_dispatch). Real
+# delete happens only when confirm input is exactly DELETE-RESIDUE.
+# Do not dispatch while session-test or a migrate shard-2 run is
+# active: the workflow concurrency group serializes against
+# session-test, and the verify job's group serializes against
+# migrate shard 2, but nothing serializes against a human using the
+# same account elsewhere.
+
+name: residue-cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type DELETE-RESIDUE to delete dest Backup 122624+122625"
+        type: string
+        default: ""
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # Same group as session-test: both workflows use the shared and
+  # shard-2 sessions, so they must never overlap.
+  group: gori2-session-test
+  cancel-in-progress: false
+
+jobs:
+  delete-residue:
+    name: delete residue (shared account only)
+    if: ${{ inputs.confirm == 'DELETE-RESIDUE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: gori2-shared-session
+      cancel-in-progress: false
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Delete residue pair (shared session only)
+        shell: bash
+        env:
+          # ONLY the shared session. No shard session, no bot token,
+          # no Turso, no source chat in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          GORI_RESIDUE_CLEANUP_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          python residue_cleanup.py --execute --mode delete \
+            --run-id "$GITHUB_RUN_ID"
+
+  verify-cross-account:
+    name: verify gone cross-account (shard 2, read-only)
+    needs: delete-residue
+    if: ${{ always() && inputs.confirm == 'DELETE-RESIDUE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      # Same group as migrate shard 2: never overlap that session.
+      group: gori2-shard-2
+      cancel-in-progress: false
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Verify residue gone (shard 2 session only, read-only)
+        shell: bash
+        env:
+          # ONLY shard 2's session, mapped to the generic name. No
+          # shared session, no bot token, no Turso in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_2 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          GORI_RESIDUE_CLEANUP_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          python residue_cleanup.py --execute --mode verify \
+            --run-id "$GITHUB_RUN_ID"

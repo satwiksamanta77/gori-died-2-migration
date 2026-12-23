@@ -97,6 +97,14 @@ class TestAccountFlow(unittest.TestCase):
         self.assertTrue(all(s[1] == 4119 for s in sends))  # Backup topic
         self.assertTrue(all(o.port == 80 for o in c.dc_options))
 
+    def test_deleted_verified_is_sender_only_not_cross_account(self):
+        # Gate 3 lesson: shard 0 passed sender-view verify while its
+        # pair still existed for everyone else. The result must say so.
+        r = run(FakeClient())
+        self.assertTrue(r["deleted_verified"])
+        self.assertEqual(r["deleted_verified_scope"], "sender_only")
+        self.assertFalse(r["cross_account_verified"])
+
     def test_file_failure_still_deletes_text_no_retry(self):
         c = FakeClient(fail_on="file")
         r = run(c)
