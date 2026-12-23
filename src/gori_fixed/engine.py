@@ -1,0 +1,1090 @@
+"""Corrected copy engine core (transport-agnostic, synchronous).
+
+Send protocol per message -- the order is the fix:
+  1. begin_intent (ledger row first, fencing checked)
+  2. if intent pre-existed / sent_unverified: VERIFY in destination
+     (marker, then fingerprint multiset) and adopt; never blind-resend
+  3. pre-upload duplicate guard against dest multiset snapshot
+  4. heartbeat check immediately before send; lease loss = stop, no send
+  5. send with deterministic random_id + idempotency key
+       - FloodWait: sleep, does NOT consume an attempt, cursor untouched,
+         re-check lease; flood longer than remaining budget => park
+       - Ambiguous (timeout): mark sent_unverified, verify-search, adopt if
+         found; retry ONLY after a verify that found nothing; if verify
+         itself fails, park -- an unverified retry is how doubles are born
+       - Definite failure: bot-copy fallback; payload built meta-None-safe
+  6. confirm in one transaction (row settle + monotonic cursor)
+  7. any unrecoverable failure: park-don't-skip, topic stops head-of-line
+
+Real adapter note (later, approved deploy): Telethon is async; run heartbeat
+as a task that cancels the copy loop on failure, and never do blocking sync
+HTTP inside the event loop (old api_post blocked heartbeat). This core stays
+sync so every bug shape is a deterministic unit test.
+"""
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from dataclasses import dataclass
+from typing import Callable, Optional, Protocol
+
+from .guard import DestGuard
+from .guarantees import LoopBreaker, backoff_delay, verify_completeness
+from .ledger import Ledger, SETTLED
+from .models import (UPLOAD_CEILING_BYTES, AmbiguousSendError, Claim,
+                     superseded_key,
+                     DefiniteSendError, DestMessage, FloodWaitError,
+                     FencingError, HeadOfLineError, LeaseLost, LoopAlarm,
+                     SourceMessage, TopicResult, build_payload,
+                     topic_random_id)
+
+
+class Transport(Protocol):
+    def list_dest(self, dest_topic_id: int) -> list: ...
+    def search_dest(self, dest_topic_id: int, fingerprint: str = "",
+                    marker_prefix: str = "") -> list: ...
+    def send(self, dest_topic_id: int, msg: SourceMessage, caption: str) -> int: ...
+    def bot_copy(self, dest_topic_id: int, msg: SourceMessage, caption: str) -> int: ...
+    def send_placeholder(self, dest_topic_id: int, msg: SourceMessage, text: str) -> int: ...
+    def find_topics(self, title: str) -> list: ...
+    def create_topic(self, title: str, random_id: int) -> int: ...
+    def delete_messages(self, dest_topic_id: int, new_msg_ids: list) -> dict: ...
+    def get_message(self, new_msg_id: int): ...
+    def send_album(self, dest_topic_id: int, msgs: list, captions: list) -> list: ...
+
+
+@dataclass
+class EngineConfig:
+    lease_seconds: float = 3600.0      # 60 min lease
+    budget_seconds: float = 2700.0     # 45 min budget, strictly < lease
+    max_attempts: int = 3
+    marker_enabled: bool = True        # caption marker; disable only if fingerprint+random_id verified live
+    alarm_excess: int = 10
+    bot_fallback: bool = True
+    loop_threshold: int = 5        # same old_msg_id attempts => breaker
+    backoff_base: float = 60.0     # parked-topic retry backoff (jittered)
+    backoff_cap: float = 3600.0
+    expected_epoch: object = None   # split-brain guard; None = unchecked (tests)
+    expected_author_id: object = None  # migration account/bot id (F7);
+    # when set + adapter fills DestMessage.author_id, copies by any
+    # other author are never adopted (marker is predictable)
+
+    def __post_init__(self):
+        for name in ("lease_seconds", "budget_seconds",
+                     "backoff_base", "backoff_cap"):
+            v = getattr(self, name)
+            if (isinstance(v, bool) or not isinstance(v, (int, float))
+                    or not math.isfinite(v) or v <= 0):
+                raise ValueError(f"{name} must be finite > 0, got {v!r}")
+        for name in ("max_attempts", "alarm_excess", "loop_threshold"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                if name == "alarm_excess" and v == 0:
+                    continue
+                raise ValueError(f"{name} must be a positive int, got {v!r}")
+        for name in ("marker_enabled", "bot_fallback"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be bool")
+        if self.expected_author_id is not None and (
+                isinstance(self.expected_author_id, bool)
+                or not isinstance(self.expected_author_id, int)
+                or self.expected_author_id <= 0):
+            raise ValueError("expected_author_id must be a positive int")
+        if self.budget_seconds >= self.lease_seconds:
+            raise ValueError("budget must be < lease (old: 48 > 40)")
+
+
+class Engine:
+    def __init__(self, ledger: Ledger, transport: Transport,
+                 config: EngineConfig = EngineConfig(),
+                 sleeper: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.time):
+        self.ledger, self.transport, self.cfg = ledger, transport, config
+        self.sleeper, self.clock = sleeper, clock
+
+    # -- topic creation: intent + verify + conditional save -----------------
+    def ensure_dest_topic(self, topic_root: int, title: str,
+                          operator_approved_dest_id=None) -> int:
+        """Dest topic identity, never title matching (sweep2 F3).
+
+        A sole existing topic with this title is NOT adopted on title
+        alone: it may be a renamed/duplicate/wrong course topic, and
+        first-writer-wins mapping would lock the error in forever.
+        Adoption requires identity proof, one of:
+          * random_id echo: transport.find_topic_by_random_id(
+            topic_random_id(topic_root)) returns it -- we created it
+            before a crash and the deterministic random_id proves it;
+          * operator_approved_dest_id == that id (manual mapping
+            import, operator verified the topic out of band).
+        No existing title match -> create with the deterministic
+        random_id (crash retry echoes the same topic). >1 title
+        match -> LoopAlarm split. Sole match without proof ->
+        LoopAlarm park for manual mapping; nothing is created or
+        copied into it."""
+        if not isinstance(title, str) or not title:
+            raise ValueError("title must be a non-empty str")
+        if operator_approved_dest_id is not None and (
+                isinstance(operator_approved_dest_id, bool)
+                or not isinstance(operator_approved_dest_id, int)
+                or operator_approved_dest_id <= 0):
+            raise ValueError("operator_approved_dest_id must be a positive int")
+        t = self.ledger.topic(topic_root)
+        if t is None:
+            raise ValueError(f"unknown topic_root={topic_root}; refusing to "
+                             "create a dest topic for an unregistered topic")
+        if t["dest_topic_id"]:
+            return t["dest_topic_id"]
+        random_id = topic_random_id(topic_root)
+        intent = self.ledger.topic_create_intent(topic_root, title, random_id)
+        # Proof 1: random_id echo (our own crash-interrupted create,
+        # possibly under the intent's original pre-rename title).
+        echo = getattr(self.transport, "find_topic_by_random_id", None)
+        dest_id = echo(random_id) if echo is not None else None
+        if dest_id is not None and (isinstance(dest_id, bool)
+                                    or not isinstance(dest_id, int)
+                                    or dest_id <= 0):
+            raise LoopAlarm(f"malformed random_id echo {dest_id!r}")
+        if dest_id is None:
+            titles = [title]
+            if intent.get("title") and intent["title"] != title:
+                titles.append(intent["title"])
+            existing = []
+            for cand in titles:
+                for x in self.transport.find_topics(cand):
+                    if (isinstance(x, bool) or not isinstance(x, int)
+                            or x <= 0):
+                        raise LoopAlarm(
+                            f"malformed dest topic id {x!r} for {cand!r}")
+                    if x not in existing:
+                        existing.append(x)
+            if len(existing) > 1:
+                raise LoopAlarm(
+                    f"split dest topics {existing} for {title!r}; manual "
+                    "merge, do not copy into both")
+            if existing:
+                if operator_approved_dest_id == existing[0]:
+                    dest_id = existing[0]  # proof 2: operator import
+                else:
+                    raise LoopAlarm(
+                        f"sole title match dest_topic_id={existing[0]} for "
+                        f"{title!r} adopted WITHOUT identity proof refused; "
+                        "park for manual mapping (operator_approved_dest_id) "
+                        "or random_id echo -- title is not identity")
+            else:
+                dest_id = self.transport.create_topic(title, random_id)
+                if (isinstance(dest_id, bool)
+                        or not isinstance(dest_id, int) or dest_id <= 0):
+                    raise LoopAlarm(
+                        f"create_topic returned malformed id {dest_id!r}")
+        if not self.ledger.set_dest_mapping(topic_root, dest_id, title):
+            winner_row = self.ledger.topic(topic_root)
+            winner = winner_row["dest_topic_id"] if winner_row else None
+            if winner != dest_id:
+                raise LoopAlarm(
+                    f"duplicate dest topic candidate {dest_id} for {topic_root}; "
+                    f"mapping already {winner}; manual merge, do not copy into both")
+            return winner
+        return dest_id
+
+    # -- verify / adopt --------------------------------------------------------
+    def _verify(self, dest_topic_id, msg, known_new_ids, include_placeholder=False) -> Optional[DestMessage]:
+        """Search destination before any resend. Marker first (exact), then
+        fingerprint copies not already claimed by another ledger row."""
+        def identity_ok(h):
+            mc = getattr(msg, "content_id", "") or ""
+            dc = getattr(h, "content_id", "") or ""
+            if mc and dc and mc != dc:
+                return False
+            if (self.cfg.expected_author_id is not None
+                    and h.author_id is not None
+                    and h.author_id != self.cfg.expected_author_id):
+                return False
+            return True
+        hits = self.transport.search_dest(
+            dest_topic_id, marker_prefix=msg.idempotency_key[:16])
+        marker_matches, placeholder_match = [], None
+        for h in hits:
+            if h.marker_key_prefix != msg.idempotency_key[:16]:
+                continue
+            if h.dest_topic_id != dest_topic_id:
+                continue  # wrong-topic copy never satisfies this topic
+            # A placeholder carries the same marker; it must not shadow a
+            # real copy (placeholder+real both present shape).
+            if h.fingerprint.startswith("placeholder:"):
+                if (include_placeholder
+                        and h.fingerprint == "placeholder:" + msg.fingerprint
+                        and identity_ok(h)):
+                    placeholder_match = h
+                continue
+            # Marker + fingerprint must both match: wrong file carrying
+            # the marker (edited/spoofed caption) is not this message.
+            if h.fingerprint != msg.fingerprint or not identity_ok(h):
+                continue
+            if h.new_msg_id in known_new_ids and not include_placeholder:
+                continue
+            if h.new_msg_id not in {m.new_msg_id for m in marker_matches}:
+                marker_matches.append(h)
+        if len(marker_matches) > 1:
+            return None  # duplicate marker copies: park/alarm, no pick
+        if marker_matches:
+            return marker_matches[0]
+        if placeholder_match is not None:
+            return placeholder_match
+        hits = self.transport.search_dest(dest_topic_id, fingerprint=msg.fingerprint)
+        for h in sorted(hits, key=lambda d: d.new_msg_id):
+            if (h.new_msg_id not in known_new_ids
+                    and h.dest_topic_id == dest_topic_id
+                    and h.fingerprint == msg.fingerprint
+                    and identity_ok(h)):
+                return h
+        return None
+
+    def _heartbeat_or_stop(self, claim: Claim, topic_row=None):
+        """Ownership is READ-checked before every send (stolen/expired
+        lease stops copying exactly as before); the lease is only
+        WRITE-renewed when less than half of it remains. Was one
+        fsync'd write transaction per file. Fencing is still asserted
+        inside begin_intent/confirm transactions, so a lease lost
+        between check and send cannot ledger a copy."""
+        now = self.clock()
+        # topic_row: the allowlist read from moments ago in the same
+        # iteration; reusing it saves one point read per file. Retry
+        # attempts pass None and re-read (lease may have moved).
+        t = topic_row if topic_row is not None else self.ledger.topic(
+            claim.topic_root)
+        if (not t or t["claimed_by"] != claim.worker_id
+                or t["fencing_token"] != claim.fencing_token
+                or not t["lease_expires_at"] or t["lease_expires_at"] <= now):
+            raise LeaseLost(f"lease lost topic={claim.topic_root} token={claim.fencing_token}")
+        if t["lease_expires_at"] - now < self.cfg.lease_seconds / 2:
+            if not self.ledger.heartbeat(claim, self.cfg.lease_seconds, now=now):
+                raise LeaseLost(f"lease lost topic={claim.topic_root} token={claim.fencing_token}")
+
+    # -- park / completeness helpers --------------------------------------
+    def _park(self, claim, msg, result, reason, alarm=False):
+        """Park head-of-line: reason + jittered retry_after persisted,
+        cursor held, topic pending. Ledger failure while parking (DB
+        down) still parks in the result -- never skip, never send next."""
+        attempts = 1
+        try:
+            row = self.ledger.upload(msg.topic_root, msg.old_msg_id)
+            if row:
+                attempts = max(1, row["attempts"] + 1)
+        except Exception:
+            pass
+        retry_after = self.clock() + backoff_delay(
+            attempts, msg.idempotency_key,
+            self.cfg.backoff_base, self.cfg.backoff_cap)
+        try:
+            self.ledger.park(claim, msg, now=self.clock(), reason=reason,
+                             retry_after=retry_after)
+        except Exception as e:
+            reason = f"{reason} (park persist failed: {type(e).__name__}: {e})"
+        result.parked_at, result.reason = msg.old_msg_id, reason
+        result.retry_after = retry_after
+        if alarm:
+            result.alarms.append(reason)
+        return result
+
+    def _finish(self, claim, dest_topic_id, messages, result):
+        """Attach pending list + completeness verdict to every result.
+        Done is only ever the verifier's call (equality + no pending)."""
+        try:
+            rows = self.ledger.uploads_light(claim.topic_root)  # no captions
+            dest = self.transport.list_dest(dest_topic_id)
+            rep = verify_completeness(claim.topic_root, messages, rows,
+                                      dest, dest_topic_id)
+            # Holes in the registered manifest BEYOND this slice, and an
+            # empty slice, can never be 'done' -- the verifier only sees
+            # what it was handed.
+            manifest_pending = []
+            try:
+                _t = self.ledger.topic(claim.topic_root)
+                manifest_pending = self.ledger.manifest_unsettled(
+                    claim.topic_root,
+                    after=_t["cursor"] if _t else None)
+            except Exception:
+                manifest_pending = []
+            if manifest_pending or not messages:
+                rep.done = False
+                rep.fully_real = False
+            result.completeness = rep
+            result.pending = sorted(set(rep.pending) | set(rep.missing)
+                                    | set(rep.wrong_topic)
+                                    | set(manifest_pending))
+        except Exception as e:
+            result.warnings.append(
+                f"completeness unverified ({type(e).__name__}: {e}); "
+                "topic NOT done")
+            if result.parked_at is None and messages:
+                result.pending = [m.old_msg_id for m in messages]
+        return result
+
+    def process_many(self, jobs, force_topics=()):
+        """Multi-topic scheduler -- the user's smart way: a topic with an
+        issue stays pending (reason + retry_after backoff) and OTHER
+        topics keep progressing. jobs = [(claim, dest_topic_id, msgs)].
+        A parked topic inside its backoff window is not re-attempted
+        (no timer re-post loop) unless forced (human fixed it / manual
+        resume). One topic's exception -- incl. ledger DB down for its
+        intent -- parks that topic only; it never blocks or skips into
+        another topic, and nothing is sent for a topic whose intent
+        could not be ledgered. Returns {topic_root: TopicResult}."""
+        out = {}
+        for job in jobs:
+            try:
+                claim, dest_topic_id, messages = job
+                msgs = sorted(messages, key=lambda m: m.old_msg_id)
+                topic_key = claim.topic_root
+            except Exception as e:
+                # One malformed job must not kill the whole scheduler wave
+                # (other topics continue). Keyed negative: no topic to park.
+                r = TopicResult(topic_root=-len(out) - 1)
+                r.parked_at = -1
+                r.reason = f"malformed job ({type(e).__name__}: {e}); skipped job only"
+                r.alarms.append(r.reason)
+                out[r.topic_root] = r
+                continue
+            if topic_key in out:
+                # Same topic twice in one wave: processing both could
+                # double-send under two claims; keep first, alarm second.
+                out[topic_key].warnings.append(
+                    "duplicate job for topic in same wave; second refused")
+                continue
+            try:
+                t = self.ledger.topic(claim.topic_root)
+            except Exception as e:
+                r = TopicResult(topic_root=claim.topic_root)
+                r.parked_at = msgs[0].old_msg_id if msgs else -1
+                r.reason = f"ledger unavailable: {type(e).__name__}: {e}; pending"
+                r.pending = [m.old_msg_id for m in msgs]
+                out[claim.topic_root] = r
+                continue
+            if (t and t.get("retry_after") and t["retry_after"] > self.clock()
+                    and claim.topic_root not in force_topics
+                    and t.get("park_old_msg_id") is not None):
+                head = None
+                try:
+                    head = self.ledger.first_unsettled(claim.topic_root)
+                except Exception:
+                    head = t["park_old_msg_id"]
+                if head is not None:
+                    r = TopicResult(topic_root=claim.topic_root)
+                    r.parked_at = head
+                    r.reason = (f"pending (backoff): {t.get('park_reason') or 'parked'}")
+                    r.retry_after = t["retry_after"]
+                    r.pending = [m.old_msg_id for m in msgs
+                                 if m.old_msg_id >= head]
+                    out[claim.topic_root] = r
+                    continue
+            try:
+                out[claim.topic_root] = self.process_topic(
+                    claim, dest_topic_id, msgs)
+            except (LeaseLost, FencingError) as e:
+                r = TopicResult(topic_root=claim.topic_root)
+                r.parked_at = msgs[0].old_msg_id if msgs else -1
+                r.reason = f"{type(e).__name__}: {e}; pending, other topics continue"
+                r.pending = [m.old_msg_id for m in msgs]
+                out[claim.topic_root] = r
+            except Exception as e:  # ledger down etc: park this topic only
+                r = TopicResult(topic_root=claim.topic_root)
+                r.parked_at = msgs[0].old_msg_id if msgs else -1
+                r.reason = (f"{type(e).__name__}: {e}; topic pending, "
+                            "nothing skipped, other topics continue")
+                r.pending = [m.old_msg_id for m in msgs]
+                out[claim.topic_root] = r
+        return out
+
+    def _dest_mapping_error(self, claim, dest_topic_id):
+        """Caller-supplied dest must BE the mapped dest (sweep2 F3):
+        mapping 7 + caller 999 previously sent to 999 and ledgered
+        done. Unmapped topic copies nowhere until ensure_dest_topic
+        establishes a mapping with identity proof."""
+        if (isinstance(dest_topic_id, bool)
+                or not isinstance(dest_topic_id, int)
+                or dest_topic_id <= 0):
+            return f"malformed dest_topic_id {dest_topic_id!r}; refusing"
+        t = self.ledger.topic(claim.topic_root)
+        if t is None:
+            return (f"unknown topic_root={claim.topic_root}; refusing "
+                    "to copy without a registered mapping")
+        mapped = t["dest_topic_id"]
+        if not mapped:
+            return ("no dest mapping for topic; refusing to copy into "
+                    f"caller-supplied dest {dest_topic_id} -- establish "
+                    "mapping via ensure_dest_topic/manual import first")
+        if dest_topic_id != mapped:
+            return (f"dest mismatch: caller dest_topic_id={dest_topic_id} "
+                    f"!= mapped dest {mapped}; refusing, nothing sent")
+        return None
+
+    # -- main loop ---------------------------------------------------------------
+    def process_topic(self, claim: Claim, dest_topic_id: int,
+                      messages: list) -> TopicResult:
+        messages = list(messages)  # materialize: generator must not exhaust
+        msgs = sorted(messages, key=lambda m: m.old_msg_id)
+        uniq, seen = [], set()
+        for m in msgs:  # first occurrence wins; key includes topic so a
+            # cross-topic duplicate old_msg_id is not hidden by dedupe
+            key = (getattr(m, "topic_root", None), m.old_msg_id)
+            if key not in seen:
+                seen.add(key); uniq.append(m)
+        foreign = [m for m in uniq
+                   if not isinstance(m, SourceMessage)
+                   or m.topic_root != claim.topic_root]
+        if foreign:
+            result = TopicResult(topic_root=claim.topic_root)
+            result.parked_at = foreign[0].old_msg_id
+            result.reason = ("cross-topic message in slice (IDOR); "
+                             "refusing whole slice, nothing sent")
+            result.alarms.append(result.reason)
+            result.pending = [m.old_msg_id for m in uniq]
+            return self._finish(claim, dest_topic_id, uniq, result)
+        dest_error = self._dest_mapping_error(claim, dest_topic_id)
+        if dest_error:
+            result = TopicResult(topic_root=claim.topic_root)
+            result.parked_at = uniq[0].old_msg_id if uniq else -1
+            result.reason = dest_error
+            result.alarms.append(dest_error)
+            result.pending = [m.old_msg_id for m in uniq]
+            t = self.ledger.topic(claim.topic_root)
+            finish_dest = (t["dest_topic_id"] if t and t["dest_topic_id"]
+                           else dest_topic_id
+                           if isinstance(dest_topic_id, int)
+                           and not isinstance(dest_topic_id, bool)
+                           and dest_topic_id > 0 else 1)
+            result = self._finish(claim, finish_dest, uniq, result)
+            if result.completeness is not None and not (
+                    t and t["dest_topic_id"]):
+                result.completeness.done = False
+                result.completeness.fully_real = False
+            result.parked_at = uniq[0].old_msg_id if uniq else -1
+            result.reason = dest_error
+            if dest_error not in result.alarms:
+                result.alarms.append(dest_error)
+            return result
+        try:
+            result = self._process_topic_inner(claim, dest_topic_id, messages)
+        except (LeaseLost, FencingError):
+            raise
+        except Exception as e:
+            # Ledger DB down / confirm failure / verify transport failure:
+            # park at the earliest unsettled message, send nothing more.
+            # A copy that already committed is adopted next wave by
+            # verify (intent-first), never re-posted.
+            result = TopicResult(topic_root=claim.topic_root)
+            head = uniq[0] if uniq else None
+            try:
+                unsettled = self.ledger.first_unsettled(claim.topic_root)
+                for m in uniq:
+                    if m.old_msg_id == unsettled:
+                        head = m
+            except Exception:
+                pass
+            if head is not None:
+                self._park(claim, head, result,
+                           f"{type(e).__name__}: {e}; parked, cursor held")
+            else:
+                result.parked_at = -1
+                result.reason = f"{type(e).__name__}: {e}"
+        return self._finish(claim, dest_topic_id, uniq, result)
+
+    def _process_topic_inner(self, claim: Claim, dest_topic_id: int,
+                      messages: list) -> TopicResult:
+        """messages: full source list for the topic, any order; processed in
+        old_msg_id order, head-of-line. Checkpoint resume = settled rows and
+        cursor are read from ledger, pending intents reconciled first."""
+        result = TopicResult(topic_root=claim.topic_root)
+        if self.cfg.expected_epoch is not None:
+            self.ledger.assert_epoch(self.cfg.expected_epoch)
+        t = self.ledger.topic(claim.topic_root)
+        if not t or not t["closed"] or not t["allowed"]:
+            result.parked_at = -1
+            result.reason = "not in closed-topic allowlist; refusing"
+            return result
+        dest_error = self._dest_mapping_error(claim, dest_topic_id)
+        if dest_error:
+            result.parked_at = -1
+            result.reason = dest_error
+            result.alarms.append(dest_error)
+            return result
+        messages = sorted(messages, key=lambda m: m.old_msg_id)
+        seen_ids = {}
+        for m in messages:
+            if m.old_msg_id in seen_ids and seen_ids[m.old_msg_id] != m.fingerprint:
+                result.alarms.append(
+                    f"duplicate source old_msg_id={m.old_msg_id} with different "
+                    "content; refusing to guess which is real")
+                result.parked_at = m.old_msg_id
+                return result
+            seen_ids[m.old_msg_id] = m.fingerprint
+        deduped, seen2 = [], set()
+        for m in messages:
+            key = (m.topic_root, m.old_msg_id)
+            if key not in seen2:
+                seen2.add(key); deduped.append(m)
+        messages = deduped
+        # Register the source sequence: from now the ledger itself
+        # refuses any settle/cursor that jumps an unsettled earlier id.
+        self.ledger.register_manifest(claim, messages, now=self.clock())
+        if messages:
+            # Caller handed us a slice with a hole: an unsettled manifest
+            # id at/below the slice max that is NOT in the slice (earlier
+            # slice, or gap inside the range). Sending the tail would
+            # post it before the hole (wrong order + ledger HOL rollback
+            # after the send). Park, send none.
+            in_slice = {m.old_msg_id for m in messages}
+            holes = [i for i in self.ledger.manifest_unsettled(
+                     claim.topic_root, after=t["cursor"])
+                     if i <= messages[-1].old_msg_id and i not in in_slice]
+            if holes:
+                result.parked_at = holes[0]
+                result.reason = (f"head-of-line: old_msg_id={holes[0]} still "
+                                 "pending and not in slice; refusing to "
+                                 "skip to later messages")
+                result.alarms.append(result.reason)
+                return result
+        expected = Counter(m.fingerprint for m in messages)
+        try:
+            snapshot = self.transport.list_dest(dest_topic_id)
+        except Exception as e:
+            if messages:
+                return self._park(claim, messages[0], result,
+                                  f"dest snapshot failed ({type(e).__name__}: {e}); "
+                                  "parked, no blind upload")
+            raise
+        # ONE light read for the whole topic (was upload() per message
+        # + known_new_ids() full scan per verify): the claim holder is
+        # the only writer, so mirroring its own confirms into this map
+        # and guard.known_new_ids is exact, not a stale cache.
+        uploads_map = self.ledger.uploads_map(claim.topic_root)
+        guard = DestGuard(expected, snapshot,
+                          {r["new_msg_id"] for r in uploads_map.values()
+                           if r["new_msg_id"] is not None},
+                          alarm_excess=self.cfg.alarm_excess,
+                          expected_name_keys=Counter(
+                              superseded_key(m.file_name) for m in messages
+                              if m.kind == "media" and m.file_name),
+                          expected_author_id=self.cfg.expected_author_id)
+        result.warnings.extend(guard.check_snapshot_warnings())
+        result.alarms.extend(guard.check_snapshot_alarms())
+        if result.alarms:
+            # Loop-shaped destination: alarm + park before uploading anything.
+            if messages:
+                head_msg = messages[0]
+                unsettled = self.ledger.first_unsettled(claim.topic_root)
+                for m in messages:
+                    if m.old_msg_id == unsettled:
+                        head_msg = m; break
+                try:
+                    self.ledger.begin_intent(claim, head_msg, now=self.clock())
+                except Exception:
+                    pass
+                return self._park(claim, head_msg, result,
+                                  "loop alarm on snapshot; parked for manual repair")
+            result.reason = "loop alarm on snapshot; parked for manual repair"
+            return result
+
+        i = 0
+        while i < len(messages):
+            msg = messages[i]
+            # Album: consecutive same grouped_id = one intent set, one send.
+            if msg.grouped_id is not None:
+                j = i
+                while j < len(messages) and messages[j].grouped_id == msg.grouped_id:
+                    j += 1
+                if j - i > 1:
+                    stop = self._process_album(claim, dest_topic_id,
+                                               messages[i:j], guard, result,
+                                               uploads_map)
+                    if stop:
+                        return result
+                    i = j
+                    continue
+            i += 1
+            existing = uploads_map.get(msg.old_msg_id)
+            # Allowlist re-check gates ACTING (intent/send/park), not
+            # skipping settled rows: setallow-off mid-copy still stops
+            # the holder before the next send, but a settled-resume
+            # wave no longer pays a topic() read per message.
+            if not (existing and existing["status"] in SETTLED
+                    and msg.kind != "missing"
+                    and msg.media_kind != "unknown"):
+                t_now = self.ledger.topic(claim.topic_root)
+                if not t_now or not t_now["closed"] or not t_now["allowed"]:
+                    result.parked_at, result.reason = msg.old_msg_id, "topic disallowed mid-copy; stopping"
+                    return result
+            if msg.kind == "missing" or msg.media_kind == "unknown":
+                # Deleted-at-source / unclassifiable must NOT advance
+                # cursor as 'skipped' (missing hole). Park for a verdict.
+                self.ledger.begin_intent(claim, msg, now=self.clock())
+                return self._park(
+                    claim, msg, result,
+                    "source message missing/unclassifiable; parked, cursor held")
+            if existing and existing["status"] in SETTLED:
+                if existing["status"] == "dead" and existing["placeholder"]:
+                    # Real copy may have arrived (manual/bot): supersede the
+                    # placeholder instead of showing/copying both.
+                    found = self._verify(dest_topic_id, msg,
+                                         guard.known_new_ids)
+                    if found is not None and not found.fingerprint.startswith("placeholder:"):
+                        ph = self.ledger.supersede_placeholder(
+                            claim, msg, found.new_msg_id, now=self.clock())
+                        if ph:
+                            result.warnings.append(
+                                f"placeholder {ph} superseded by real {found.new_msg_id}; "
+                                "delete placeholder via repair")
+                            result.adopted += 1
+                            guard.known_new_ids.add(found.new_msg_id)
+                            uploads_map[msg.old_msg_id] = {
+                                **existing, "status": "done",
+                                "placeholder": 0,
+                                "new_msg_id": found.new_msg_id}
+                continue
+            intent_preexisted = bool(existing and (
+                existing["attempts"] > 0 or existing["status"] == "sent_unverified"))
+            row = self.ledger.begin_intent(claim, msg, now=self.clock())
+            if row["status"] in SETTLED:
+                continue
+
+            # Crash-after-send / ambiguous prior attempt: verify, adopt, no resend.
+            if intent_preexisted:
+                try:
+                    found = self._verify(dest_topic_id, msg,
+                                         guard.known_new_ids)
+                except Exception as e:
+                    return self._park(
+                        claim, msg, result,
+                        f"verify failed ({type(e).__name__}: {e}); parked, "
+                        "never blind-retry")
+                if found is not None:
+                    self.ledger.confirm(claim, msg, found.new_msg_id, now=self.clock())
+                    uploads_map[msg.old_msg_id] = {
+                        "old_msg_id": msg.old_msg_id, "status": "done",
+                        "attempts": existing["attempts"] if existing else 0,
+                        "placeholder": 0, "new_msg_id": found.new_msg_id}
+                    guard.note_adopted(found)
+                    result.adopted += 1
+                    result.confirmed += 1
+                    continue
+
+            # Pre-upload duplicate guard (orphan copies, loop files).
+            adopt = guard.adoptable(msg, intent_preexisted)
+            if adopt is not None:
+                self.ledger.confirm(claim, msg, adopt.new_msg_id, now=self.clock())
+                uploads_map[msg.old_msg_id] = {
+                    "old_msg_id": msg.old_msg_id, "status": "done",
+                    "attempts": existing["attempts"] if existing else 0,
+                    "placeholder": 0, "new_msg_id": adopt.new_msg_id}
+                guard.note_adopted(adopt)
+                result.adopted += 1
+                result.confirmed += 1
+                continue
+
+            ph = guard.adoptable_placeholder(msg)
+            if ph is not None:
+                self.ledger.confirm(claim, msg, ph.new_msg_id, status="dead",
+                                    placeholder=True, now=self.clock())
+                uploads_map[msg.old_msg_id] = {
+                    "old_msg_id": msg.old_msg_id, "status": "dead",
+                    "attempts": existing["attempts"] if existing else 0,
+                    "placeholder": 1, "new_msg_id": ph.new_msg_id}
+                guard.note_adopted(ph)
+                result.adopted += 1
+                result.placeholders += 1
+                result.warnings.append(
+                    f"orphan placeholder {ph.new_msg_id} adopted as "
+                    "dead+placeholder; supersede with real copy via repair")
+                continue
+
+            # Attempt cap + loop breaker gate the SEND, not adoption:
+            # a copy that already landed can still be adopted at cap,
+            # but no new send happens past cap whatever the row status
+            # (sent_unverified at cap previously re-sent next wave).
+            attempts_so_far = existing["attempts"] if existing else 0
+            marker_copies = guard.marker_counts.get(
+                (msg.idempotency_key[:16], "real"), 0)
+            breaker = LoopBreaker(self.cfg.loop_threshold).check(
+                msg.old_msg_id, attempts_so_far, marker_copies)
+            if breaker and attempts_so_far >= self.cfg.loop_threshold:
+                return self._park(claim, msg, result, breaker, alarm=True)
+            if attempts_so_far >= self.cfg.max_attempts:
+                return self._park(
+                    claim, msg, result,
+                    f"attempt cap {self.cfg.max_attempts} reached across "
+                    "waves; parked for human, timer will not re-send",
+                    alarm=True)
+            if breaker:
+                return self._park(claim, msg, result, breaker, alarm=True)
+
+            try:
+                new_id, status, placeholder = self._send_one(
+                    claim, dest_topic_id, msg, guard.known_new_ids,
+                    topic_row=t_now)
+            except LeaseLost:
+                raise
+            except LoopAlarm as e:
+                return self._park(claim, msg, result, str(e), alarm=True)
+            except Exception as e:  # park-don't-skip: stop at head of line
+                return self._park(claim, msg, result,
+                                  f"{type(e).__name__}: {e}")
+
+            if isinstance(new_id, bool) or not isinstance(new_id, int) or new_id <= 0:
+                # Transport returned a malformed id: a copy may have
+                # committed under an unknown id. Park sent-unverified so
+                # next wave verifies/adopts instead of blind re-sending.
+                self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                return self._park(
+                    claim, msg, result,
+                    f"malformed new_msg_id {new_id!r} from transport; park",
+                    alarm=True)
+            bad = self._post_send_check(dest_topic_id, msg, new_id, placeholder)
+            if bad:
+                self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                return self._park(claim, msg, result, bad, alarm=True)
+            if not placeholder:
+                try:
+                    guard.note_sent(msg, new_id)   # loop-breaker, pre-ledger
+                except LoopAlarm as e:
+                    self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                    return self._park(claim, msg, result, str(e), alarm=True)
+            self.ledger.confirm(claim, msg, new_id, status=status,
+                                placeholder=placeholder, now=self.clock())
+            uploads_map[msg.old_msg_id] = {
+                "old_msg_id": msg.old_msg_id, "status": status,
+                "attempts": existing["attempts"] if existing else 0,
+                "placeholder": int(bool(placeholder)),
+                "new_msg_id": new_id}
+            guard.known_new_ids.add(new_id)
+            if placeholder:
+                result.placeholders += 1
+            result.confirmed += 1
+        return result
+
+    def _post_send_check(self, dest_topic_id, msg, new_id, placeholder=False):
+        """Wrong-topic (landed in General) and truncated uploads must not be
+        ledgered done. Returns a park reason or None."""
+        get = getattr(self.transport, "get_message", None)
+        if get is None:
+            return None
+        d = get(new_id)
+        if d is None:
+            return f"post-send verify: new_msg_id={new_id} not found; park"
+        if d.dest_topic_id != dest_topic_id:
+            return (f"wrong-topic: copy {new_id} landed in topic "
+                    f"{d.dest_topic_id}, expected {dest_topic_id}; park for repair")
+        if not placeholder and msg.kind == "media" and msg.size and d.size != msg.size:
+            return (f"truncated/mismatched upload {new_id}: dest size {d.size} "
+                    f"!= source {msg.size}; park, do not ledger done")
+        return None
+
+    def _process_album(self, claim, dest_topic_id, album, guard, result,
+                       uploads_map=None):
+        """Album as one intent set: intents for ALL items first, verify/
+        adopt any already-sent items, send the missing as ONE album,
+        confirm all in ONE bulk transaction. A crash mid-album therefore
+        resumes by adoption, never by splitting/re-posting singles.
+        Returns True if the topic must stop (parked)."""
+        t_now = self.ledger.topic(claim.topic_root)
+        if not t_now or not t_now["closed"] or not t_now["allowed"]:
+            result.parked_at = album[0].old_msg_id
+            result.reason = "topic disallowed mid-copy; stopping"
+            return True
+        pending = []
+        pending_attempts = {}
+        for msg in album:
+            existing = (uploads_map.get(msg.old_msg_id)
+                        if uploads_map is not None else
+                        self.ledger.upload(msg.topic_root, msg.old_msg_id))
+            if existing and existing["status"] in SETTLED:
+                continue
+            pre = bool(existing and (existing["attempts"] > 0
+                                     or existing["status"] == "sent_unverified"))
+            self.ledger.begin_intent(claim, msg, now=self.clock())
+            found = None
+            if pre:
+                found = self._verify(dest_topic_id, msg,
+                                     guard.known_new_ids)
+            if found is None:
+                found = guard.adoptable(msg, pre)
+            if found is None:
+                ph = guard.adoptable_placeholder(msg)
+                if ph is not None:
+                    self.ledger.confirm(claim, msg, ph.new_msg_id,
+                                        status="dead", placeholder=True,
+                                        now=self.clock())
+                    if uploads_map is not None:
+                        uploads_map[msg.old_msg_id] = {
+                            "old_msg_id": msg.old_msg_id, "status": "dead",
+                            "attempts": existing["attempts"] if existing else 0,
+                            "placeholder": 1, "new_msg_id": ph.new_msg_id}
+                    guard.note_adopted(ph)
+                    result.adopted += 1
+                    result.placeholders += 1
+                    continue
+            if found is not None:
+                self.ledger.confirm(claim, msg, found.new_msg_id, now=self.clock())
+                if uploads_map is not None:
+                    uploads_map[msg.old_msg_id] = {
+                        "old_msg_id": msg.old_msg_id, "status": "done",
+                        "attempts": existing["attempts"] if existing else 0,
+                        "placeholder": 0, "new_msg_id": found.new_msg_id}
+                guard.note_adopted(found)
+                result.adopted += 1
+                result.confirmed += 1
+            else:
+                pending.append(msg)
+                pending_attempts[msg.old_msg_id] = (
+                    existing["attempts"] if existing else 0)
+        if not pending:
+            return False
+        # Album must not bypass single-message policy: missing/unknown
+        # parks, service/placeholder/oversize need placeholder/bot route,
+        # attempt cap / loop breaker gate the send. Park whole album at
+        # its head; nothing sent, tail not skipped.
+        for m in pending:
+            if (m.kind == "missing" or m.media_kind in
+                    ("unknown", "service", "placeholder")
+                    or m.size > UPLOAD_CEILING_BYTES):
+                return self._park(
+                    claim, pending[0], result,
+                    f"album item old_msg_id={m.old_msg_id} needs "
+                    "single-message route (missing/unknown/service/"
+                    "placeholder/oversize); album parked, nothing sent") or True
+            if pending_attempts[m.old_msg_id] >= min(
+                    self.cfg.max_attempts, self.cfg.loop_threshold):
+                return self._park(
+                    claim, pending[0], result,
+                    f"album item old_msg_id={m.old_msg_id} attempt cap / "
+                    "loop breaker reached; parked for human",
+                    alarm=True) or True
+        captions = [m.caption_with_marker(self.cfg.marker_enabled) for m in pending]
+        flood_total, flood_waits = 0.0, 0
+        while True:
+            self._heartbeat_or_stop(claim)
+            try:
+                ids = self.transport.send_album(dest_topic_id, pending, captions)
+                break
+            except FloodWaitError as e:
+                flood_waits += 1
+                if (isinstance(e.seconds, bool)
+                        or not isinstance(e.seconds, (int, float))
+                        or not math.isfinite(e.seconds) or e.seconds < 0
+                        or flood_waits > 100):
+                    self._park(claim, pending[0], result,
+                               f"album flood wait malformed/storm ({e.seconds!r}); park")
+                    return True
+                flood_total += e.seconds
+                if flood_total > self.cfg.budget_seconds:
+                    self._park(claim, pending[0], result,
+                               "album cumulative flood exceeds budget; park")
+                    return True
+                self.sleeper(e.seconds)
+                continue
+            except AmbiguousSendError:
+                ids = None
+                break
+            except LeaseLost:
+                raise
+            except Exception as e:
+                # Definite album failure consumes an attempt per pending
+                # item (previously 0 forever: timer re-sent album endlessly).
+                for m in pending:
+                    try:
+                        self.ledger.note_attempt(claim, m, now=self.clock())
+                    except Exception:
+                        pass
+                self._park(claim, pending[0], result,
+                           f"album {type(e).__name__}: {e}")
+                return True
+        if ids is None:  # ambiguous: verify each item, adopt, never resend
+            for m in pending:
+                self.ledger.mark_sent_unverified(claim, m, now=self.clock())
+            ids, claimed = [], set()
+            for m in pending:
+                try:
+                    found = self._verify(
+                        dest_topic_id, m,
+                        guard.known_new_ids | claimed)
+                except Exception as ve:
+                    self._park(claim, m, result,
+                               f"album ambiguous and verify failed ({ve}); park")
+                    return True
+                if found is None:
+                    self._park(claim, m, result,
+                               "album ambiguous, item unverified; park whole album")
+                    return True
+                claimed.add(found.new_msg_id)
+                ids.append(found.new_msg_id)
+        # Partial / malformed album return: NEVER zip-truncate and move
+        # on (that skips the tail of the album). Adopt the verified
+        # prefix in order, park at the first unverified item, stop.
+        if (not isinstance(ids, (list, tuple))
+                or len(ids) != len(pending) or len(set(ids)) != len(ids)
+                or any(type(i) is not int or i <= 0 for i in ids)
+                or set(ids) & guard.known_new_ids):
+            for m in pending:
+                self.ledger.mark_sent_unverified(claim, m, now=self.clock())
+            for m in pending:
+                found = None
+                try:
+                    found = self._verify(
+                        dest_topic_id, m,
+                        guard.known_new_ids)
+                except Exception:
+                    found = None
+                if found is None:
+                    self._park(claim, m, result,
+                               f"album partial return ({len(ids)}/{len(pending)} "
+                               "ids); item unverified, park whole album")
+                    return True
+                self.ledger.confirm(claim, m, found.new_msg_id, now=self.clock())
+                guard.note_adopted(found)
+                result.adopted += 1
+                result.confirmed += 1
+            return False
+        for m, nid in zip(pending, ids):
+            bad = self._post_send_check(dest_topic_id, m, nid)
+            if bad:
+                # Mark ALL pending sent-unverified: the good prefix copies
+                # already landed; leaving them plain 'intent' risks a
+                # blind re-send next wave (duplicate).
+                for mm in pending:
+                    self.ledger.mark_sent_unverified(claim, mm, now=self.clock())
+                self._park(claim, m, result, bad, alarm=True)
+                return True
+        try:
+            for m, nid in zip(pending, ids):
+                guard.note_sent(m, nid)  # loop-breaker BEFORE ledgering
+        except LoopAlarm as e:
+            for mm in pending:
+                self.ledger.mark_sent_unverified(claim, mm, now=self.clock())
+            self._park(claim, pending[0], result, str(e), alarm=True)
+            return True
+        self.ledger.bulk_apply(claim, [
+            {"msg": m, "new_msg_id": nid, "cursor": m.old_msg_id}
+            for m, nid in zip(pending, ids)], now=self.clock())
+        if uploads_map is not None:
+            for m, nid in zip(pending, ids):
+                uploads_map[m.old_msg_id] = {
+                    "old_msg_id": m.old_msg_id, "status": "done",
+                    "attempts": pending_attempts.get(m.old_msg_id, 0),
+                    "placeholder": 0, "new_msg_id": nid}
+        result.confirmed += len(pending)
+        return False
+
+    def _send_one(self, claim, dest_topic_id, msg, known_new_ids=(),
+                  topic_row=None):
+        caption = msg.caption_with_marker(self.cfg.marker_enabled)
+        oversize = msg.size > UPLOAD_CEILING_BYTES
+        # Service events / source placeholders cannot be recreated as
+        # themselves: ONE ledgered placeholder, counted by completeness,
+        # never silently dropped and never faked as a real copy.
+        placeholder_only = msg.media_kind in ("service", "placeholder")
+        attempts = 0
+        flood_total = 0.0
+        flood_waits = 0
+        while attempts < self.cfg.max_attempts:
+            self._heartbeat_or_stop(claim, topic_row=topic_row)
+            topic_row = None  # retries re-read the lease
+            try:
+                if oversize or placeholder_only:
+                    # Bot copy has no 2GB ceiling: try it before placeholder
+                    # (not for service events -- bot cannot recreate those).
+                    if self.cfg.bot_fallback and not placeholder_only:
+                        try:
+                            return self.transport.bot_copy(dest_topic_id, msg, caption), "done", False
+                        except DefiniteSendError:
+                            pass
+                        except AmbiguousSendError:
+                            self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                            found = self._verify(dest_topic_id, msg,
+                                                 known_new_ids)
+                            if found is not None:
+                                return found.new_msg_id, "done", False
+                            raise DefiniteSendError("oversize bot copy ambiguous, unverified; park")
+                    text = (f"[placeholder] {msg.media_kind or 'file'} "
+                            f"{msg.file_name} ({msg.size} bytes) "
+                            f"{'service event; cannot be recreated' if placeholder_only else 'exceeds upload ceiling; manual upload needed'}. "
+                            f"{msg.caption} {msg.marker}")
+                    if len(text) > 4096:  # truncate body, never the marker
+                        suffix = " " + msg.marker
+                        text = text[:4096 - len(suffix)].rstrip() + suffix
+                    try:
+                        return self.transport.send_placeholder(dest_topic_id, msg, text), "dead", True
+                    except AmbiguousSendError:
+                        # Placeholder may exist: verify by marker, never post
+                        # a second placeholder beside it.
+                        self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                        found = self._verify(dest_topic_id, msg,
+                                             known_new_ids,
+                                             include_placeholder=True)
+                        if found is not None:
+                            return found.new_msg_id, "dead", True
+                        raise DefiniteSendError("placeholder ambiguous, unverified; park")
+                return self.transport.send(dest_topic_id, msg, caption), "done", False
+            except FloodWaitError as e:
+                # FloodWait is not a failure: no attempt consumed, no cursor
+                # movement (old bug advanced cursor past never-copied msgs).
+                flood_waits += 1
+                if (isinstance(e.seconds, bool)
+                        or not isinstance(e.seconds, (int, float))
+                        or not math.isfinite(e.seconds) or e.seconds < 0):
+                    raise DefiniteSendError(
+                        f"malformed flood wait {e.seconds!r}; park")
+                if flood_waits > 100:
+                    # Zero/short flood storm: cumulative seconds never
+                    # exceed budget and attempts never consume -- without
+                    # an iteration cap this loops forever inside the claim.
+                    raise DefiniteSendError("flood storm (>100 waits); park")
+                flood_total += e.seconds
+                if flood_total > self.cfg.budget_seconds:
+                    # Repeated floods must not loop forever inside one claim
+                    # (attempts never consumed) while the lease burns.
+                    raise DefiniteSendError(
+                        f"cumulative flood {flood_total}s exceeds budget; park")
+                self.sleeper(e.seconds)
+                continue
+            except AmbiguousSendError:
+                attempts += 1
+                self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                try:
+                    found = self._verify(dest_topic_id, msg,
+                                         known_new_ids)
+                except Exception as ve:
+                    raise DefiniteSendError(
+                        f"ambiguous send and verify failed ({ve}); park, never blind-retry")
+                if found is not None:
+                    return found.new_msg_id, "done", False
+                # Verified absent: retry with SAME idempotency key/random_id.
+                continue
+            except DefiniteSendError as e:
+                attempts += 1
+                self.ledger.note_attempt(claim, msg, now=self.clock())
+                if self.cfg.bot_fallback and not oversize and not placeholder_only:
+                    try:
+                        new_id = self.transport.bot_copy(dest_topic_id, msg, caption)
+                    except DefiniteSendError:
+                        # Both routes definite-failed: consume the attempt
+                        # and park (caller), cursor held, never skip.
+                        self.ledger.note_attempt(claim, msg, now=self.clock())
+                        raise
+                    except AmbiguousSendError:
+                        self.ledger.mark_sent_unverified(claim, msg, now=self.clock())
+                        try:
+                            found = self._verify(dest_topic_id, msg,
+                                                 known_new_ids)
+                        except Exception as ve:
+                            raise DefiniteSendError(
+                                f"bot copy ambiguous and verify failed ({ve}); park")
+                        if found is not None:
+                            return found.new_msg_id, "done", False
+                        raise DefiniteSendError("bot copy ambiguous, verify found nothing; park")
+                    # Regression: e.meta may be None here. Payload must build.
+                    payload = build_payload(msg, e.meta, new_id)
+                    assert payload["new_msg_id"] == new_id
+                    return new_id, "done", False
+                if attempts >= self.cfg.max_attempts:
+                    raise
+        raise DefiniteSendError(f"max attempts {self.cfg.max_attempts} exhausted")

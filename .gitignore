@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.session
+*.session-journal
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+.dev.vars
+migrate-shard-*.log

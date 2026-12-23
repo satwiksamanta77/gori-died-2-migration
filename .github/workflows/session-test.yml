@@ -1,0 +1,124 @@
+# Gori died session test -- SEPARATE from migrate, which stays disabled.
+#
+# Proves each EXISTING Actions session secret still works, one account
+# at a time (sequential matrix, max-parallel 1: sessions must never run
+# in parallel -- parallel use of one auth key revokes it). Each job
+# sees ONLY its own session secret. Per account: get_me, source/dest
+# access + newest ids, send 1 marked text + 1 small file to the dest
+# Backup topic (4119, empty, not a course topic), verify, delete,
+# verify gone. Bot job: get_me only.
+#
+# Manual dispatch ONLY (no schedule, no repository_dispatch). Real
+# sends happen only when confirm input is exactly SEND-TEST.
+
+name: session-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type SEND-TEST to really send+delete test messages"
+        type: string
+        default: ""
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gori2-session-test
+  cancel-in-progress: false
+
+jobs:
+  account:
+    name: session ${{ matrix.shard }}
+    if: ${{ inputs.confirm == 'SEND-TEST' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - shard: "0"
+            secret_name: TELEGRAM_SESSION_0
+          - shard: "1"
+            secret_name: TELEGRAM_SESSION_1
+          - shard: "2"
+            secret_name: TELEGRAM_SESSION_2
+          - shard: "3"
+            secret_name: TELEGRAM_SESSION_3
+          - shard: "4"
+            secret_name: TELEGRAM_SESSION_4
+          - shard: "shared"
+            secret_name: TELEGRAM_SESSION
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Session test (this account only)
+        shell: bash
+        env:
+          # ONLY this matrix account's session secret.
+          TELEGRAM_SESSION: ${{ secrets[matrix.secret_name] }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          GORI_SESSION_TEST_CONFIRM: ${{ inputs.confirm }}
+          SHARD_LABEL: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          [[ "$SHARD_LABEL" =~ ^(0|1|2|3|4|shared)$ ]] \
+            || { echo "::error::invalid shard label"; exit 1; }
+          python session_test.py --execute --mode account \
+            --shard "$SHARD_LABEL" --run-id "$GITHUB_RUN_ID" \
+            --backup-topic 4119
+
+  bot:
+    name: bot get_me only
+    needs: account
+    if: ${{ always() && inputs.confirm == 'SEND-TEST' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Bot token check (get_me only, no send)
+        shell: bash
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          GORI_SESSION_TEST_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          python session_test.py --execute --mode bot --shard bot \
+            --run-id "$GITHUB_RUN_ID"

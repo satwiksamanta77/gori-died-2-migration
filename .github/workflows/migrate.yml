@@ -1,79 +1,562 @@
-name: Telegram Migration (Gori Died 2)
+# Gori died migration workflow -- FIXED system, NOT YET ENABLED.
+#
+# FREEZE STATE: this file alone runs nothing. The live workflow in the
+# PUBLIC repo satwiksamanta77/gori-died-2-migration stays
+# disabled_manually until the USER enables it manually, after the
+# one-shard proof in the deploy runbook. There is deliberately NO
+# schedule trigger; the only doors are workflow_dispatch (manual) and
+# repository_dispatch type "migrate" (panel/cron Workers, behind the
+# single Turso dispatch_lock).
+#
+# Safety properties (docs/PANEL_CRON_SITE_PATCHES.md sections 5, 8, 14):
+# - Least privilege: permissions contents:read only.
+# - Session isolation: five jobs shard-0..shard-4, exactly one runs
+#   (selected shard), and each job's engine step receives ONLY its own
+#   TELEGRAM_SESSION_<n> secret, mapped to TELEGRAM_SESSION. The old
+#   shared manual session, MIGRATE_KEY and WORKER_URL are gone: the
+#   engine talks to Turso directly.
+# - Secrets are step-level env on the engine step only, never in run:
+#   text, never echoed. Untrusted dispatch payload reaches the shell
+#   only through env: and is regex-validated before use.
+# - Dry-run is the default everywhere; --execute requires dry_run to
+#   be explicitly false (plus GORI_EXECUTE_CONFIRM=1, set by the
+#   validated shell step, never by the payload).
+# - Budget 45 min < lease 60 min < job timeout 55 min (old bug was
+#   budget 48 > lease 40).
+# - Action refs are pinned to full commit SHAs resolved via the
+#   GitHub API 2026-12-23 (checkout v7.0.1, setup-python v7.1.0,
+#   upload-artifact v7.0.2). This file still runs nothing while the
+#   workflow is disabled_manually in the repo.
+
+name: migrate
 
 on:
   repository_dispatch:
     types: [migrate]
   workflow_dispatch:
+    inputs:
+      shard:
+        description: "Shard to run (one session, one job)"
+        type: choice
+        options: ["0", "1", "2", "3", "4"]
+        default: "0"
+        required: true
+      dry_run:
+        description: "Dry-run (plan only). Uncheck ONLY for a real execute run."
+        type: boolean
+        default: true
+        required: true
+      pilot:
+        description: "Pilot cap: max pending messages (0 = all)"
+        type: string
+        default: "0"
+        required: false
+      topic:
+        description: "Only this topic_root id (empty = all pending topics)"
+        type: string
+        default: ""
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
-  migrate:
+  shard-0:
+    name: shard 0
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.shard == '0')
+      || (github.event_name == 'repository_dispatch'
+      && format('{0}', github.event.client_payload.shard) == '0') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 59
+    timeout-minutes: 55
     concurrency:
-      group: gori2-${{ github.event.client_payload.shard || format('manual-{0}', github.run_id) }}
+      group: gori2-shard-0
       cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      SHARD_RAW: ${{ inputs.shard || github.event.client_payload.shard }}
+      # format() keeps boolean false as the string 'false' (a bare ||
+      # would swallow it and silently force dry-run). Missing payload
+      # value -> empty -> shell defaults to dry-run true.
+      DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      PILOT_RAW: ${{ inputs.pilot || github.event.client_payload.pilot }}
+      TOPIC_RAW: ${{ inputs.topic || github.event.client_payload.topic }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Validate dispatch inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shard="${SHARD_RAW:-}"
+          dry_run="${DRY_RUN_RAW:-true}"
+          pilot="${PILOT_RAW:-0}"
+          topic="${TOPIC_RAW:-}"
+          [[ "$shard" =~ ^[0-4]$ ]] || { echo "::error::invalid shard"; exit 1; }
+          [ "$shard" = "0" ] || { echo "::error::shard/job mismatch"; exit 1; }
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "$pilot" =~ ^[0-9]{1,6}$ ]] || { echo "::error::invalid pilot"; exit 1; }
+          [[ "$topic" =~ ^[0-9]{0,12}$ ]] || { echo "::error::invalid topic"; exit 1; }
+          {
+            echo "SHARD=$shard"
+            echo "DRY_RUN=$dry_run"
+            echo "PILOT=$pilot"
+            echo "TOPIC=$topic"
+          } >> "$GITHUB_ENV"
+          echo "validated shard=$shard dry_run=$dry_run pilot=$pilot topic=${topic:-all}"
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          python-version: '3.11'
+          persist-credentials: false
 
-      - name: Install deps
-        run: pip install -r requirements.txt
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
 
-      - name: Run migration worker
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run migration engine (shard 0 session only)
+        shell: bash
         env:
+          # Only this shard's session. No other shard session, no shared
+          # session, no MIGRATE_KEY, no WORKER_URL in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_0 }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
-          TELEGRAM_SESSION_0: ${{ secrets.TELEGRAM_SESSION_0 }}
-          TELEGRAM_SESSION_1: ${{ secrets.TELEGRAM_SESSION_1 }}
-          TELEGRAM_SESSION_2: ${{ secrets.TELEGRAM_SESSION_2 }}
-          TELEGRAM_SESSION_3: ${{ secrets.TELEGRAM_SESSION_3 }}
-          TELEGRAM_SESSION_4: ${{ secrets.TELEGRAM_SESSION_4 }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
           NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
-          WORKER_URL: ${{ secrets.WORKER_URL }}
-          MIGRATE_KEY: ${{ secrets.MIGRATE_KEY }}
-          # Bot API copyMessage fallback for MTProto-unservable files (2026-09-11).
-          # Unset secret => empty string => fallback dormant, zero behavior change.
-          # Needs the bot in BOTH chats (post rights in dest). No size limit.
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          TIME_BUDGET_MIN: '48'
-          SHARD: ${{ github.event.client_payload.shard || 'manual' }}
-          # Unbuffered stdout. `print()` in migrate.py does not pass flush=True,
-          # and stdout to a non-TTY is 8 KB block-buffered, so when GitHub
-          # SIGKILLs the job at `timeout-minutes` the whole buffer dies with the
-          # process. That is why every cancelled run looked like it had crashed
-          # immediately: the log showed nothing past the first flushed [DIAG]
-          # line even though the worker had been transferring for 59 minutes.
-          # An unflushed log is worse than no log - it points at the wrong place.
-          PYTHONUNBUFFERED: '1'
-          # DIAGNOSTICS. Every failure now emits one `[DIAG] {json}` line with the
-          # document identity, how many bytes ever arrived, and the telethon
-          # records that preceded the give-up. Without the telethon logger the
-          # only message we ever saw was "Request was unsuccessful N time(s)",
-          # which names no cause at all.
-          DIAG: '1'
-          TELETHON_LOG: ${{ github.event.client_payload.telethon_log || 'INFO' }}
-          DIAG_FILE: ${{ runner.temp }}/migrate_diag.jsonl
-        run: python migrate.py
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(--shard "$SHARD" --pilot "$PILOT"
+                --budget-minutes 45 --lease-minutes 60)
+          if [ -n "$TOPIC" ]; then
+            args+=(--topic "$TOPIC")
+          fi
+          if [ "$DRY_RUN" = "false" ]; then
+            # Execute ONLY on explicit dry_run=false. The confirm flag
+            # is set here, from the validated value, never by payload.
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          set -o pipefail
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}" 2>&1 \
+            | tee "migrate-shard-0.log"
 
-      # Always: a crashed or rate-limited run is exactly when the log matters.
-      - name: Diagnostics artifact
+      # actions/upload-artifact v7.0.2 (pinned full SHA)
+      - name: Upload engine log (no secrets, short retention)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: diag-${{ github.event.client_payload.shard || 'manual' }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/migrate_diag.jsonl
+          name: migrate-shard-0-log-${{ github.run_id }}
+          path: migrate-shard-0.log
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 7
 
-      # Surfaces the pattern on the run page itself: one line per failing
-      # message, and whether Telegram ever sent a single byte for it.
-      - name: Failure pattern
+  shard-1:
+    name: shard 1
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.shard == '1')
+      || (github.event_name == 'repository_dispatch'
+      && format('{0}', github.event.client_payload.shard) == '1') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-1
+      cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      SHARD_RAW: ${{ inputs.shard || github.event.client_payload.shard }}
+      # format() keeps boolean false as the string 'false' (a bare ||
+      # would swallow it and silently force dry-run). Missing payload
+      # value -> empty -> shell defaults to dry-run true.
+      DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      PILOT_RAW: ${{ inputs.pilot || github.event.client_payload.pilot }}
+      TOPIC_RAW: ${{ inputs.topic || github.event.client_payload.topic }}
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shard="${SHARD_RAW:-}"
+          dry_run="${DRY_RUN_RAW:-true}"
+          pilot="${PILOT_RAW:-0}"
+          topic="${TOPIC_RAW:-}"
+          [[ "$shard" =~ ^[0-4]$ ]] || { echo "::error::invalid shard"; exit 1; }
+          [ "$shard" = "1" ] || { echo "::error::shard/job mismatch"; exit 1; }
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "$pilot" =~ ^[0-9]{1,6}$ ]] || { echo "::error::invalid pilot"; exit 1; }
+          [[ "$topic" =~ ^[0-9]{0,12}$ ]] || { echo "::error::invalid topic"; exit 1; }
+          {
+            echo "SHARD=$shard"
+            echo "DRY_RUN=$dry_run"
+            echo "PILOT=$pilot"
+            echo "TOPIC=$topic"
+          } >> "$GITHUB_ENV"
+          echo "validated shard=$shard dry_run=$dry_run pilot=$pilot topic=${topic:-all}"
+
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run migration engine (shard 1 session only)
+        shell: bash
+        env:
+          # Only this shard's session. No other shard session, no shared
+          # session, no MIGRATE_KEY, no WORKER_URL in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_1 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(--shard "$SHARD" --pilot "$PILOT"
+                --budget-minutes 45 --lease-minutes 60)
+          if [ -n "$TOPIC" ]; then
+            args+=(--topic "$TOPIC")
+          fi
+          if [ "$DRY_RUN" = "false" ]; then
+            # Execute ONLY on explicit dry_run=false. The confirm flag
+            # is set here, from the validated value, never by payload.
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          set -o pipefail
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}" 2>&1 \
+            | tee "migrate-shard-1.log"
+
+      # actions/upload-artifact v7.0.2 (pinned full SHA)
+      - name: Upload engine log (no secrets, short retention)
         if: always()
-        run: python diag_report.py "${{ runner.temp }}/migrate_diag.jsonl"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: migrate-shard-1-log-${{ github.run_id }}
+          path: migrate-shard-1.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  shard-2:
+    name: shard 2
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.shard == '2')
+      || (github.event_name == 'repository_dispatch'
+      && format('{0}', github.event.client_payload.shard) == '2') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      SHARD_RAW: ${{ inputs.shard || github.event.client_payload.shard }}
+      # format() keeps boolean false as the string 'false' (a bare ||
+      # would swallow it and silently force dry-run). Missing payload
+      # value -> empty -> shell defaults to dry-run true.
+      DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      PILOT_RAW: ${{ inputs.pilot || github.event.client_payload.pilot }}
+      TOPIC_RAW: ${{ inputs.topic || github.event.client_payload.topic }}
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shard="${SHARD_RAW:-}"
+          dry_run="${DRY_RUN_RAW:-true}"
+          pilot="${PILOT_RAW:-0}"
+          topic="${TOPIC_RAW:-}"
+          [[ "$shard" =~ ^[0-4]$ ]] || { echo "::error::invalid shard"; exit 1; }
+          [ "$shard" = "2" ] || { echo "::error::shard/job mismatch"; exit 1; }
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "$pilot" =~ ^[0-9]{1,6}$ ]] || { echo "::error::invalid pilot"; exit 1; }
+          [[ "$topic" =~ ^[0-9]{0,12}$ ]] || { echo "::error::invalid topic"; exit 1; }
+          {
+            echo "SHARD=$shard"
+            echo "DRY_RUN=$dry_run"
+            echo "PILOT=$pilot"
+            echo "TOPIC=$topic"
+          } >> "$GITHUB_ENV"
+          echo "validated shard=$shard dry_run=$dry_run pilot=$pilot topic=${topic:-all}"
+
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run migration engine (shard 2 session only)
+        shell: bash
+        env:
+          # Only this shard's session. No other shard session, no shared
+          # session, no MIGRATE_KEY, no WORKER_URL in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_2 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(--shard "$SHARD" --pilot "$PILOT"
+                --budget-minutes 45 --lease-minutes 60)
+          if [ -n "$TOPIC" ]; then
+            args+=(--topic "$TOPIC")
+          fi
+          if [ "$DRY_RUN" = "false" ]; then
+            # Execute ONLY on explicit dry_run=false. The confirm flag
+            # is set here, from the validated value, never by payload.
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          set -o pipefail
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}" 2>&1 \
+            | tee "migrate-shard-2.log"
+
+      # actions/upload-artifact v7.0.2 (pinned full SHA)
+      - name: Upload engine log (no secrets, short retention)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: migrate-shard-2-log-${{ github.run_id }}
+          path: migrate-shard-2.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  shard-3:
+    name: shard 3
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.shard == '3')
+      || (github.event_name == 'repository_dispatch'
+      && format('{0}', github.event.client_payload.shard) == '3') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-3
+      cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      SHARD_RAW: ${{ inputs.shard || github.event.client_payload.shard }}
+      # format() keeps boolean false as the string 'false' (a bare ||
+      # would swallow it and silently force dry-run). Missing payload
+      # value -> empty -> shell defaults to dry-run true.
+      DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      PILOT_RAW: ${{ inputs.pilot || github.event.client_payload.pilot }}
+      TOPIC_RAW: ${{ inputs.topic || github.event.client_payload.topic }}
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shard="${SHARD_RAW:-}"
+          dry_run="${DRY_RUN_RAW:-true}"
+          pilot="${PILOT_RAW:-0}"
+          topic="${TOPIC_RAW:-}"
+          [[ "$shard" =~ ^[0-4]$ ]] || { echo "::error::invalid shard"; exit 1; }
+          [ "$shard" = "3" ] || { echo "::error::shard/job mismatch"; exit 1; }
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "$pilot" =~ ^[0-9]{1,6}$ ]] || { echo "::error::invalid pilot"; exit 1; }
+          [[ "$topic" =~ ^[0-9]{0,12}$ ]] || { echo "::error::invalid topic"; exit 1; }
+          {
+            echo "SHARD=$shard"
+            echo "DRY_RUN=$dry_run"
+            echo "PILOT=$pilot"
+            echo "TOPIC=$topic"
+          } >> "$GITHUB_ENV"
+          echo "validated shard=$shard dry_run=$dry_run pilot=$pilot topic=${topic:-all}"
+
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run migration engine (shard 3 session only)
+        shell: bash
+        env:
+          # Only this shard's session. No other shard session, no shared
+          # session, no MIGRATE_KEY, no WORKER_URL in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_3 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(--shard "$SHARD" --pilot "$PILOT"
+                --budget-minutes 45 --lease-minutes 60)
+          if [ -n "$TOPIC" ]; then
+            args+=(--topic "$TOPIC")
+          fi
+          if [ "$DRY_RUN" = "false" ]; then
+            # Execute ONLY on explicit dry_run=false. The confirm flag
+            # is set here, from the validated value, never by payload.
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          set -o pipefail
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}" 2>&1 \
+            | tee "migrate-shard-3.log"
+
+      # actions/upload-artifact v7.0.2 (pinned full SHA)
+      - name: Upload engine log (no secrets, short retention)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: migrate-shard-3-log-${{ github.run_id }}
+          path: migrate-shard-3.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  shard-4:
+    name: shard 4
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.shard == '4')
+      || (github.event_name == 'repository_dispatch'
+      && format('{0}', github.event.client_payload.shard) == '4') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-4
+      cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      SHARD_RAW: ${{ inputs.shard || github.event.client_payload.shard }}
+      # format() keeps boolean false as the string 'false' (a bare ||
+      # would swallow it and silently force dry-run). Missing payload
+      # value -> empty -> shell defaults to dry-run true.
+      DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      PILOT_RAW: ${{ inputs.pilot || github.event.client_payload.pilot }}
+      TOPIC_RAW: ${{ inputs.topic || github.event.client_payload.topic }}
+    steps:
+      - name: Validate dispatch inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          shard="${SHARD_RAW:-}"
+          dry_run="${DRY_RUN_RAW:-true}"
+          pilot="${PILOT_RAW:-0}"
+          topic="${TOPIC_RAW:-}"
+          [[ "$shard" =~ ^[0-4]$ ]] || { echo "::error::invalid shard"; exit 1; }
+          [ "$shard" = "4" ] || { echo "::error::shard/job mismatch"; exit 1; }
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          [[ "$pilot" =~ ^[0-9]{1,6}$ ]] || { echo "::error::invalid pilot"; exit 1; }
+          [[ "$topic" =~ ^[0-9]{0,12}$ ]] || { echo "::error::invalid topic"; exit 1; }
+          {
+            echo "SHARD=$shard"
+            echo "DRY_RUN=$dry_run"
+            echo "PILOT=$pilot"
+            echo "TOPIC=$topic"
+          } >> "$GITHUB_ENV"
+          echo "validated shard=$shard dry_run=$dry_run pilot=$pilot topic=${topic:-all}"
+
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run migration engine (shard 4 session only)
+        shell: bash
+        env:
+          # Only this shard's session. No other shard session, no shared
+          # session, no MIGRATE_KEY, no WORKER_URL in this job.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_4 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(--shard "$SHARD" --pilot "$PILOT"
+                --budget-minutes 45 --lease-minutes 60)
+          if [ -n "$TOPIC" ]; then
+            args+=(--topic "$TOPIC")
+          fi
+          if [ "$DRY_RUN" = "false" ]; then
+            # Execute ONLY on explicit dry_run=false. The confirm flag
+            # is set here, from the validated value, never by payload.
+            export GORI_EXECUTE_CONFIRM=1
+            args+=(--execute)
+          else
+            args+=(--dry-run)
+          fi
+          set -o pipefail
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}" 2>&1 \
+            | tee "migrate-shard-4.log"
+
+      # actions/upload-artifact v7.0.2 (pinned full SHA)
+      - name: Upload engine log (no secrets, short retention)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: migrate-shard-4-log-${{ github.run_id }}
+          path: migrate-shard-4.log
+          if-no-files-found: ignore
+          retention-days: 7
