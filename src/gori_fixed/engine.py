@@ -440,9 +440,11 @@ class Engine:
                     return self.transport.search_dest(dest_topic_id, **kw)
                 except FloodWaitError as e:
                     waits += 1
-                    if waits > 10 or e.seconds > 300:
+                    if waits > 6 or e.seconds > 300:
                         raise
-                    self.sleeper(e.seconds + 1)
+                    # Backoff: search quota needs real recovery,
+                    # flood+1s retries re-flooded 11x per wave.
+                    self.sleeper(min(120.0, (e.seconds + 1) * waits))
         hits = search(marker_prefix=msg.idempotency_key[:16])
         marker_matches, placeholder_match = [], None
         for h in hits:

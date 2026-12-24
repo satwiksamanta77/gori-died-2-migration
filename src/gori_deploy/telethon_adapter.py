@@ -1457,8 +1457,12 @@ class TelethonTransport:
                         for p in params.values())):
                 try:
                     force_dc_port(client, self.dc_port)
+                    # limit=5: exact unique marker, newest first.
+                    # Unbounded collect scanned ~28s/search and
+                    # search-flooded shard0 at head 64681 (waves
+                    # 51486264611/51487874205/51490583097 delta0).
                     raw_msgs = self._collect(
-                        iter_messages, self.dest_chat_id,
+                        iter_messages, self.dest_chat_id, limit=5,
                         search=marker_text, reply_to=dest_topic_id)
                     for msg in raw_msgs:
                         if msg is None or _as_int(_get(msg, "id")) <= 0:
