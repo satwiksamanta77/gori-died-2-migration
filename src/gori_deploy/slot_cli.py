@@ -390,9 +390,12 @@ def execute_slots(args, ledger, transport, topic_entries,
             # (each edit retry re-downloads+re-uploads). 900s
             # cumulative + SlotConfig.flood_max_waits=10 across
             # verify+edit, then park; resume adopts direct-by-id.
+            # Resumable edit download: flood retries continue at
+            # byte offset, so a higher wait bound progresses
+            # instead of restarting. 60 waits / 2400s cap.
             engine = SlotEngine(ledger, transport, SlotConfig(
-                shard_count=5,
-                flood_cap_s=min(budget_s, 900.0)),
+                shard_count=5, flood_max_waits=60,
+                flood_cap_s=min(budget_s, 2400.0)),
                 sleeper=sleeper, clock=clock)
             result = engine.work_shard(
                 slot_claim, dest_topic_id, msgs_by_id,

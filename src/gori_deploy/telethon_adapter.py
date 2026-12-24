@@ -1612,6 +1612,66 @@ class TelethonTransport:
                       "actual_size": actual, "expected_size": msg.size})
         return path
 
+    def _download_resumable_edit(self, msg: SourceMessage, directory: str) -> str:
+        """Edit-path download that RESUMES a partial file across
+        FloodWait retries. Slot shards 2/3: GetFile flood 14s x11,
+        old path deleted partial + restarted from byte 0 every
+        engine retry, re-flooding the same early parts forever
+        (64547 attempts 01:00/04:22Z). Partial .part persists in
+        the prepared-edit cache directory; each retry continues
+        at the exact byte offset. Falls back to _download_one
+        when iter_download is unavailable (fakes)."""
+        client = self._require_client()
+        iter_dl = getattr(client, "iter_download", None)
+        if not callable(iter_dl) or not msg.size:
+            return self._download_one(msg, directory)
+        name = sanitize_file_name(msg.file_name) or f"{msg.old_msg_id}.bin"
+        path = os.path.join(directory, name)
+        part = path + ".part"
+        if os.path.exists(path) and os.path.getsize(path) == msg.size:
+            return path
+        offset = os.path.getsize(part) if os.path.exists(part) else 0
+        if offset > msg.size:
+            os.remove(part); offset = 0
+        if offset % 1024:  # GetFile offset alignment: drop tail
+            offset -= offset % 1024
+            with open(part, "r+b") as fh: fh.truncate(offset)
+        if offset == msg.size:
+            os.replace(part, path); return path
+        raw = self._raw_source(msg)
+        target = getattr(raw, "media", None) or raw
+        force_dc_port(client, self.dc_port)
+        async def _pump():
+            written = offset
+            with open(part, "ab") as fh:
+                async for chunk in iter_dl(
+                        target, offset=offset, chunk_size=512 * 1024,
+                        request_size=512 * 1024):
+                    if not chunk:
+                        continue
+                    fh.write(chunk); fh.flush()
+                    written += len(chunk)
+                    if written >= msg.size:
+                        break
+            return written
+        try:
+            limit = self._deadline_cap(self.timeout, "download")
+            written = self._run(_pump(), limit, lambda: DefiniteSendError(
+                "download timed out before any send",
+                meta={"phase": "download", "error_type": "TimeoutError"}))
+        except Exception as exc:
+            # Partial .part KEPT for resume; flood propagates mapped.
+            raise _map_download_error(exc) from None
+        actual = os.path.getsize(part) if os.path.exists(part) else 0
+        if actual != msg.size:
+            raise DefiniteSendError(
+                f"download size mismatch old_msg_id={msg.old_msg_id}: "
+                f"got {actual} bytes, source is {msg.size}; partial kept",
+                meta={"phase": "download", "old_msg_id": msg.old_msg_id,
+                      "actual_size": actual, "expected_size": msg.size})
+        os.replace(part, path)
+        return path
+
     def _thumb_for(self, msg: SourceMessage, directory: str):
         raw = self._raw_cache.get((msg.topic_root, msg.old_msg_id))
         if raw is None:
@@ -2262,7 +2322,7 @@ class TelethonTransport:
             if prep["path"] is None:
                 self._check_disk(prep["directory"], msg.size)
                 with self._timed("getfile", "dl", msg):
-                    prep["path"] = self._download_one(
+                    prep["path"] = self._download_resumable_edit(
                         msg, prep["directory"])
             if not prep["thumb_done"]:
                 prep["thumb"] = self._thumb_for(

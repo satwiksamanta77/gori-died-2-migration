@@ -642,6 +642,33 @@ class TestAllowlistSearchDeleteTopics(AdapterTestCase):
         self.assertTrue(rec["existed"])
         self.assertTrue(rec["supports_streaming"])
 
+    def test_edit_download_resumes_partial_after_flood(self):
+        # Slot 64547: GetFile flood deleted partial + restarted
+        # from byte 0 every retry. Resumable edit download must
+        # keep .part and continue at exact offset.
+        import os, tempfile
+        transport = self.make()
+        msg = video_source(grouped_id=None, size=3072)
+        transport._raw_source = lambda m: object()
+        offsets = []
+        calls = {"n": 0}
+        async def iter_dl(target, offset=0, chunk_size=None,
+                          request_size=None):
+            offsets.append(offset)
+            calls["n"] += 1
+            data = b"x" * 3072
+            if calls["n"] == 1:
+                yield data[offset:offset + 1024]
+                raise FloodWaitErrorFake(14)
+            yield data[offset:]
+        self.client.iter_download = iter_dl
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(FloodWaitError):
+                transport._download_resumable_edit(msg, d)
+            path = transport._download_resumable_edit(msg, d)
+            self.assertEqual(os.path.getsize(path), 3072)
+        self.assertEqual(offsets, [0, 1024])
+
     def test_edit_placeholder_error_mapping(self):
         transport = self.make()
         msg = video_source(grouped_id=None)
