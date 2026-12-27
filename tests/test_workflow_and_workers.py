@@ -727,5 +727,77 @@ class TestReadme(unittest.TestCase):
         self.assertIn("vars.EXPECTED_DB_EPOCH", text)
 
 
+class TestSessionConcurrencyHardGate(unittest.TestCase):
+    """Exactly one runner per Telegram session, across ALL workflows.
+
+    Regression: connectivity-test / verify-dest once used disjoint
+    workflow-level groups (gori2-connectivity-test / gori2-verify-dest),
+    so they could run a shard session in parallel with
+    discovery/migrate/append (gori2-shard-<n>) -- two runners, one
+    session. Every job that touches TELEGRAM_SESSION_<n> must carry
+    job-level group gori2-shard-<n>, cancel-in-progress false; no
+    workflow may declare a top-level concurrency group.
+    """
+
+    WF = DEPLOY / ".github" / "workflows"
+
+    @classmethod
+    def job_map(cls, name):
+        text = read(cls.WF / name)
+        jobs_section = text.split("\njobs:\n", 1)[1]
+        parts = re.split(r"(?m)^  ([a-z0-9_-]+):\s*$", jobs_section)
+        return text, {parts[i]: parts[i + 1]
+                      for i in range(1, len(parts), 2)}
+
+    def test_no_workflow_level_concurrency_anywhere(self):
+        for path in sorted(self.WF.glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                text = read(path)
+                self.assertNotRegex(text, r"(?m)^concurrency:")
+                self.assertNotIn("gori2-connectivity-test", text)
+                self.assertNotIn("gori2-verify-dest", text)
+                self.assertNotIn("cancel-in-progress: true", text)
+
+    def test_every_shard_session_job_in_its_shard_group(self):
+        for path in sorted(self.WF.glob("*.yml")):
+            _text, jobs = self.job_map(path.name)
+            for job, block in jobs.items():
+                shards = set(re.findall(
+                    r"secrets\.TELEGRAM_SESSION_([0-4])", block))
+                for n in shards:
+                    with self.subTest(workflow=path.name, job=job, shard=n):
+                        self.assertIn(f"group: gori2-shard-{n}", block)
+                        self.assertIn("cancel-in-progress: false", block)
+
+    def test_connectivity_matrix_legs_per_session_group(self):
+        _text, jobs = self.job_map("connectivity-test.yml")
+        account = jobs["account"]
+        self.assertIn("group: ${{ matrix.group }}", account)
+        self.assertIn("cancel-in-progress: false", account)
+        for n in range(5):
+            self.assertIn(
+                f'{{shard: "{n}", secret_name: TELEGRAM_SESSION_{n}, '
+                f"group: gori2-shard-{n}}}", account)
+        self.assertIn(
+            '{shard: "shared", secret_name: TELEGRAM_SESSION, '
+            "group: gori2-shared}", account)
+        self.assertIn("group: gori2-bot", jobs["bot"])
+        self.assertIn("cancel-in-progress: false", jobs["bot"])
+        self.assertIn("group: gori2-turso", jobs["turso"])
+        self.assertIn("cancel-in-progress: false", jobs["turso"])
+
+    def test_verify_dest_jobs_grouped_by_session(self):
+        _text, jobs = self.job_map("verify-dest.yml")
+        expected = {"dest-topic": 2, "download-probe": 0,
+                    "download-probe-shard2": 2, "diag-probe-shard0": 0,
+                    "diag-probe-shard2": 2, "dest-check": 2}
+        self.assertEqual(set(jobs), set(expected))
+        for job, n in expected.items():
+            with self.subTest(job=job):
+                self.assertIn(f"secrets.TELEGRAM_SESSION_{n}", jobs[job])
+                self.assertIn(f"group: gori2-shard-{n}", jobs[job])
+                self.assertIn("cancel-in-progress: false", jobs[job])
+
+
 if __name__ == "__main__":
     unittest.main()

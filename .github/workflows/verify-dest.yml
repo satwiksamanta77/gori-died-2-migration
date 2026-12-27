@@ -1,4 +1,11 @@
 # Read-only dest topic verify + Lane A diag probe. No send/delete/write.
+# HARD GATE: exactly one runner per Telegram session. No workflow-level
+# concurrency group (a disjoint group let this run shard 0/2 sessions in
+# parallel with discovery/migrate/append). Every job carries its
+# session's own job-level group (shard 0: gori2-shard-0, shard 2:
+# gori2-shard-2), the same groups discovery/migrate/append use,
+# cancel-in-progress false, so a job queues behind any live shard job
+# instead of sharing the session.
 # Confirms: VERIFY-DEST (dest tail + download probes, sequential),
 # DIAG-64503 (diag-probe shard 0), DIAG-64503-S2 (diag-probe shard 2,
 # dispatch only after the shard 0 run finished -- sessions sequential).
@@ -28,15 +35,15 @@ on:
         required: false
 permissions:
   contents: read
-concurrency:
-  group: gori2-verify-dest
-  cancel-in-progress: false
 jobs:
   dest-topic:
     name: dest topic tail read-only (shard 2)
     if: ${{ inputs.confirm == 'VERIFY-DEST' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -68,6 +75,9 @@ jobs:
     if: ${{ inputs.confirm == 'VERIFY-DEST' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
     env:
       GORI_DC_PORT: "443"
     steps:
@@ -101,6 +111,9 @@ jobs:
     if: ${{ inputs.confirm == 'VERIFY-DEST' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -131,6 +144,9 @@ jobs:
     if: ${{ inputs.confirm == 'DIAG-64503' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -162,6 +178,9 @@ jobs:
     if: ${{ inputs.confirm == 'DIAG-64503-S2' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -193,6 +212,9 @@ jobs:
     if: ${{ inputs.confirm == 'DEST-CHECK' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}

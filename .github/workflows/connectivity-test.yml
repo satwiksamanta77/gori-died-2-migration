@@ -1,6 +1,14 @@
 # Gori connectivity test -- READ-ONLY. No send/delete/upload/write.
 # Manual dispatch only, confirm CONNECTIVITY-ONLY. Sequential accounts
-# (session isolation), each job only its own secret. Migrate disabled.
+# (session isolation), each job only its own secret.
+# HARD GATE: exactly one runner per Telegram session. No workflow-level
+# concurrency group (a disjoint group let this run a shard session in
+# parallel with discovery/migrate/append). Each matrix leg carries its
+# session's own job-level group gori2-shard-<n> (shared: gori2-shared),
+# the same groups discovery/migrate/append use, cancel-in-progress
+# false, so a leg queues behind any live shard job instead of sharing
+# the session. Bot/turso legs use their own groups (gori2-bot /
+# gori2-turso); they hold no shard session.
 name: connectivity-test
 on:
   workflow_dispatch:
@@ -12,26 +20,26 @@ on:
         required: true
 permissions:
   contents: read
-concurrency:
-  group: gori2-connectivity-test
-  cancel-in-progress: false
 jobs:
   account:
     name: session ${{ matrix.shard }} read-only
     if: ${{ inputs.confirm == 'CONNECTIVITY-ONLY' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: ${{ matrix.group }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         include:
-          - {shard: "0", secret_name: TELEGRAM_SESSION_0}
-          - {shard: "1", secret_name: TELEGRAM_SESSION_1}
-          - {shard: "2", secret_name: TELEGRAM_SESSION_2}
-          - {shard: "3", secret_name: TELEGRAM_SESSION_3}
-          - {shard: "4", secret_name: TELEGRAM_SESSION_4}
-          - {shard: "shared", secret_name: TELEGRAM_SESSION}
+          - {shard: "0", secret_name: TELEGRAM_SESSION_0, group: gori2-shard-0}
+          - {shard: "1", secret_name: TELEGRAM_SESSION_1, group: gori2-shard-1}
+          - {shard: "2", secret_name: TELEGRAM_SESSION_2, group: gori2-shard-2}
+          - {shard: "3", secret_name: TELEGRAM_SESSION_3, group: gori2-shard-3}
+          - {shard: "4", secret_name: TELEGRAM_SESSION_4, group: gori2-shard-4}
+          - {shard: "shared", secret_name: TELEGRAM_SESSION, group: gori2-shared}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -62,6 +70,9 @@ jobs:
     if: ${{ always() && inputs.confirm == 'CONNECTIVITY-ONLY' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: gori2-bot
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -88,6 +99,9 @@ jobs:
     if: ${{ always() && inputs.confirm == 'CONNECTIVITY-ONLY' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: gori2-turso
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
