@@ -738,9 +738,14 @@ class Ledger:
             kind = it.get("media_kind", "") if isinstance(it, dict) else ""
             if not isinstance(kind, str):
                 kind = ""
+            status = it.get("status", "pending") if isinstance(it, dict) \
+                else "pending"
+            if status not in ("pending", "skipped"):
+                raise ValueError("discovery insert status must be "
+                                 "pending or skipped")
             rows.append((topic_root, old,
                          SourceMessage(topic_root, old).idempotency_key,
-                         kind[:32], now))
+                         status, kind[:32], now))
         inserted = 0
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -748,7 +753,7 @@ class Ledger:
                 cur = self.db.executemany(
                     "INSERT OR IGNORE INTO uploads(topic_root,old_msg_id,"
                     "idempotency_key,fingerprint,status,media_kind,"
-                    "updated_at) VALUES (?,?,?,'','pending',?,?)",
+                    "updated_at) VALUES (?,?,?,'',?,?,?)",
                     rows[i:i + MANIFEST_CHUNK])
                 inserted += cur.rowcount
             if inserted:

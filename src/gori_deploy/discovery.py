@@ -311,7 +311,11 @@ def plan_discovery(source_topics, source_messages,
                 "media_kind": m["media_kind"],
                 "grouped_id": m["grouped_id"],
                 "size": m["size"],
-                "status": "pending",
+                # Service events (pin/edit/topic events) are ledgered
+                # skipped directly: never dropped, but no dummy
+                # placeholder send polluting the dest topic daily.
+                "status": ("skipped" if m["media_kind"] == "service"
+                           else "pending"),
                 "is_new_topic": led is None})
 
     plan["counts"] = {

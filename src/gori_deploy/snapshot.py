@@ -220,4 +220,5 @@ def projected_pending_after(plan, ledger_topics, pending_before):
               and t.get("dest_topic_id")}
     return pending_before + sum(
         1 for m in plan.get("new_media", [])
-        if m["topic_root"] in mapped)
+        if m["topic_root"] in mapped
+        and m.get("status", "pending") == "pending")

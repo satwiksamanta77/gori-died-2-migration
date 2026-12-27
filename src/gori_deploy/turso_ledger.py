@@ -1151,8 +1151,14 @@ class TursoLedger:
             old = _pos_int("old_msg_id",
                            it["old_msg_id"] if isinstance(it, dict) else it)
             kind = it.get("media_kind", "") if isinstance(it, dict) else ""
+            status = it.get("status", "pending") if isinstance(it, dict) \
+                else "pending"
+            if status not in ("pending", "skipped"):
+                raise ValueError("discovery insert status must be "
+                                 "pending or skipped")
             rows.append((topic_root, old,
                          SourceMessage(topic_root, old).idempotency_key,
+                         status,
                          kind[:32] if isinstance(kind, str) else "", now))
 
         def unit(s):
@@ -1160,7 +1166,7 @@ class TursoLedger:
             for i in range(0, len(rows), 100):
                 chunk = rows[i:i + 100]
                 values = ", ".join(
-                    ["(?, ?, ?, '', 'pending', ?, ?)"] * len(chunk))
+                    ["(?, ?, ?, '', ?, ?, ?)"] * len(chunk))
                 r = s.execute(
                     "INSERT OR IGNORE INTO uploads (topic_root, "
                     "old_msg_id, idempotency_key, fingerprint, status, "

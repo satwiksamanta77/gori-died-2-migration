@@ -469,10 +469,12 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(applied["new_media_inserted"], 4)
         rows = fake.db.execute(
             "SELECT topic_root, old_msg_id, status FROM uploads "
-            "WHERE status='pending' ORDER BY topic_root, old_msg_id"
+            "WHERE status IN ('pending','skipped') "
+            "ORDER BY topic_root, old_msg_id"
         ).fetchall()
+        # 104 is a service event: ledgered skipped, no placeholder send
         self.assertEqual(rows, [(100, 103, "pending"),
-                                (100, 104, "pending"),
+                                (100, 104, "skipped"),
                                 (500, 501, "pending"),
                                 (500, 502, "pending")])
         t = ledger.topic(500)
