@@ -75,10 +75,15 @@ prevents same-topic double-copy.
   Up police 61252 → 122648. Retry only on owner decision if the
   source `GetFile` hang clears.
 - **Sessions exclusive:** one job = one `TELEGRAM_SESSION_<n>`, mapped
-  to `TELEGRAM_SESSION` for that job only. Shard 1 = scanner session:
-  no shard-1 copy wave while the scanner holds it. Same session in two
-  places = `AuthKeyDuplicated` = dead session. Bot token alone serves
-  the site; the Telegram user session is not a serving path.
+  to `TELEGRAM_SESSION` for that job only. Shard 1 was the retired
+  Prasan scanner session; that machine was deleted 2026-12-27
+  (single Dibakar `gori-watch` box, account kept), so shard 1 now
+  lives only as a GitHub secret with no scanner collision. Same
+  session in two places = `AuthKeyDuplicated` = dead session. Bot
+  token alone serves the site under the bot-only hard gate
+  (`GORI_WATCH_USER_SESSION_ENABLED=0`); the Telegram user session is
+  not a serving path. On-box scan-tools are disabled/flock-guarded
+  and refuse live probe while the server bot is connected.
 
 ## Secrets and log exposure
 
@@ -136,7 +141,9 @@ continue) · 3 loop alarm / fencing / lease lost / epoch mismatch ·
 - InstaBox egress: 100 GiB/month/account, ingress free; watching,
   downloading, seeks and torrent upload count on every route
   (tunnel/direct/VPN/VNC). Recheck live usage before quoting; the
-  frontend egress meter is blocked on the owner adding its secret.
+  Single Dibakar account/box since 2026-12-27 (Prasan machine
+  deleted); Admin egress meter is single-account live v24, no
+  second-account secret step.
 - Actions: one discovery job twice daily + manual waves; 45m budget
   per wave is the cost ceiling per run.
 - Turso: lane-C triggers add one stats-row write per uploads write;
@@ -166,6 +173,6 @@ continue) · 3 loop alarm / fencing / lease lost / epoch mismatch ·
 
 Placeholder retry (2 dead) · ssccourses phone retest
 (login-while-asleep + playback; not "fully done" until it passes) ·
-repo-private · egress-meter secret · discovery scope changes beyond
+repo-private · held topics 141377-141379 mapping · discovery scope changes beyond
 pilot 200 / twice-daily. Do not act on these unasked; do not restart
 retired doors or schedules unasked.

@@ -6,8 +6,12 @@ in order, captions preserved. State lives in Turso; the site
 (ssccourses) reads the same ledger and streams from the InstaBox box.
 
 > **Status (2026-12-27): append complete, discovery automation is the
-> ongoing path.** Ledger: **done 68,184 / dead 2 / skipped 7,116 /
-> pending 0**. The 6,064 duplicates the old October fleet created were
+> ongoing path, single Dibakar box.** Ledger: **done 68,298 / dead 2 /
+> skipped 7,162 / pending 0**, catalog 36,362/97. The Prasan
+> `gori-scan` machine was retired and deleted 2026-12-27 (account kept)
+> after a 783-file hash-verified backup; everything box-side runs on
+> the single Dibakar `gori-watch` box (bot-only hard gate, scan-tools
+> disabled/flock-guarded, single Admin egress meter). The 6,064 duplicates the old October fleet created were
 > deleted (excess 0); that fleet (`migrate.py`) is gone and must never
 > run again. New source uploads are found by scheduled discovery
 > (below), not by hand. Agents: read [`llms.txt`](llms.txt) first —
@@ -76,10 +80,17 @@ without faking content. The 2 dead rows are exactly this: Pratham
 **Sessions:** one process = one shard = one Telegram session; each
 Actions job receives only its own `TELEGRAM_SESSION_<n>`. Sessions are
 exclusive — the same session running anywhere else risks
-`AuthKeyDuplicated` and kills it. **Shard 1's session is the scanner's**
-(box scan/discovery support): never run a shard-1 copy wave while the
-scanner holds it, and never run two jobs on one session in parallel
-(concurrency groups `gori2-shard-<n>` enforce this in Actions).
+`AuthKeyDuplicated` and kills it. Shard 1's session was the retired
+Prasan scanner's; that machine is deleted, so the session now lives
+only as a GitHub secret and there is no scanner collision. Never run
+two jobs on one session in parallel (job-level concurrency groups
+`gori2-shard-<n>` / `gori2-shared` / `gori2-bot` / `gori2-turso`,
+cancel-in-progress false, enforce this in Actions). **Box hard gate:**
+the Dibakar streaming server is bot-only by default
+(`GORI_WATCH_USER_SESSION_ENABLED=0`; a user session loads only with
+an explicit dedicated single-holder session), and on-box scan-tools
+are disabled, flock single-flight, and refuse a live probe while the
+server bot is connected.
 
 **Catalog:** after any append/discovery wave the box auto-supplements
 its catalog from the ledger (topic stats / FTS / topic-bound signed
@@ -147,8 +158,7 @@ the data-rollback path are in `README-DEPLOY.md`.
 - Phone retest of ssccourses (login-while-asleep, playback) — site is
   not called fully done until it passes on the owner's phone.
 - Make this repo private (currently public; logs are redacted for it).
-- Egress-meter secret: not yet added by the owner, so the frontend
-  egress meter cannot read live usage until it is.
+- Held topics 141377-141379 mapping decision.
 - Quotas to watch: InstaBox egress 100 GiB/month/account (watching,
   downloading and torrent upload all count, on every route); GitHub
   Actions minutes per wave (45m budget); Turso row writes (one stats

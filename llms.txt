@@ -13,7 +13,8 @@ test doors (retired: pilot.yml, lane-a.yml, lane_a_ops.py,
 session-test, residue-cleanup).
 
 ## Current state (2026-12-27, recheck live before quoting)
-- Append COMPLETE: done 68184, dead 2, skipped 7116, pending 0.
+- Append COMPLETE + discovery catch-up: done 68298, dead 2, skipped 7162, pending 0. Catalog 36362/97.
+- SINGLE BOX (2026-12-27): Dibakar gori-watch only. Prasan gori-scan machine DELETED 2026-12-27 (account kept) after 783-file hash-verified backup. No INSTABOX_SCAN_API_KEY step; Admin egress meter is single-account (gori-watch) live v24.
 - Epoch: meta.db_epoch = gori-2026-12-23-1. Every execute surface
   asserts vars.EXPECTED_DB_EPOCH (GitHub) / EXPECTED_DB_EPOCH (Workers)
   before any claim. Missing = exit 4, mismatch = exit 3, engine
@@ -81,8 +82,21 @@ session-test, residue-cleanup).
   Concurrency groups gori2-shard-<n> prevent parallel same-session.
 - Same session anywhere else => AuthKeyDuplicated => session dead.
   Bot alone serves the site; user session is not a serving path.
-- Shard 1 session = scanner (box scan). Never run shard-1 copy wave
-  while scanner holds it. Shard 0 = discovery/append waves.
+- Shard 1 session was the retired Prasan scanner's; machine deleted
+  2026-12-27, session now GitHub-secret-only, no scanner collision.
+  Shard 0 = discovery/append waves. Job-level concurrency groups
+  gori2-shard-<n>/gori2-shared/gori2-bot/gori2-turso,
+  cancel-in-progress false (commit 5b9a8e8b, 291 tests).
+- BOX HARD GATE: Dibakar server bot-only by default
+  (GORI_WATCH_USER_SESSION_ENABLED=0, health telegram_pool_mode
+  bot-only, telegram_user_session_enabled false). User session loads
+  only if explicitly enabled with a dedicated single-holder session;
+  AuthKeyDuplicated is terminal. On-box scan-tools DISABLED (no
+  cron/systemd/daemon), flock single-flight, live probe refuses while
+  server bot connected / active streams >0 / no fresh GitHub-idle
+  attestation; sends/deletes refuse unconditionally today. Deep
+  scan/deletion stays on GitHub-dispatch door until a dedicated
+  session existing nowhere else is added + reviewed.
 - Box: direct secrets only (dashboard/proxy breaks MTProto),
   instabox pinned, DC port 80 on box / 443 on Actions runners.
 
@@ -166,7 +180,7 @@ turso/rollback.sql + turso/lane_c_rollback.sql.
 - ssccourses phone retest (login-while-asleep, playback) — not fully
   done until owner phone passes.
 - Make repo private (public now; logs redacted for it).
-- Egress-meter secret not yet added by owner.
+- Held topics 141377-141379 mapping decision.
 - Discovery scope beyond pilot 200 / twice-daily; any migrate schedule.
 - Session rotation / further deletions: owner approval first,
   list exactly what goes before deleting.
