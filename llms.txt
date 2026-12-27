@@ -1,0 +1,172 @@
+# Gori died 2 migration — agent system map (llms.txt)
+# Read this first. Then README.md (overview) and README-DEPLOY.md (runbook).
+# Last updated: 2026-12-27. Repo is PUBLIC: secret NAMES only, never values.
+
+## What this is
+Copies closed topics from protected Telegram source group "Gori died 2"
+to private dest group "My courses": in order, captions preserved,
+exactly once. Ledger in Turso. Site ssccourses reads the same ledger
+and streams/downloads via the InstaBox box (signed, topic-bound URLs).
+Old October fleet created 6,064 duplicates; deleted, excess 0; that
+code is gone and must never run again. Do not recreate send/delete
+test doors (retired: pilot.yml, lane-a.yml, lane_a_ops.py,
+session-test, residue-cleanup).
+
+## Current state (2026-12-27, recheck live before quoting)
+- Append COMPLETE: done 68184, dead 2, skipped 7116, pending 0.
+- Epoch: meta.db_epoch = gori-2026-12-23-1. Every execute surface
+  asserts vars.EXPECTED_DB_EPOCH (GitHub) / EXPECTED_DB_EPOCH (Workers)
+  before any claim. Missing = exit 4, mismatch = exit 3, engine
+  re-asserts in process. Epoch never from dispatch payload.
+- Dead 2 = hidden placeholders (source GetFile hangs):
+  Pratham topic_root 61731 old_msg_id 64503 -> dest 122637;
+  Up police topic_root 60985 old_msg_id 61252 -> dest 122648.
+  Retry = owner decision, held. Do not retry unasked.
+
+## Automation contract (the only schedule)
+- Cloudflare cron Worker dispatches .github/workflows/discovery.yml
+  at 02:30 UTC and 14:30 UTC (cron: 30 2 * * * ; 30 14 * * *).
+- discovery.yml: ONE shard-0 job. scan source closed topics/messages
+  -> apply diff to ledger -> copy wave capped pilot 200.
+  Apply is idempotent INSERT OR IGNORE on (topic_root, old_msg_id);
+  settled rows untouched; new closed topics land held skip=1 /
+  allowed=0 until operator maps dest + unskips; open/held/unknown
+  excluded with reason; identity = topic_root (rename only reported);
+  dedupe by old_msg_id never fingerprint (legit repeats preserved);
+  topic-root service message not planned as media.
+- After any wave: box catalog auto-supplement (topic_stats, FTS5,
+  topic-bound signed URLs). Without it new files stream-404.
+  A wave is not done until supplement ran.
+- migrate.yml: NO schedule. Panel Worker dispatch (single Turso
+  dispatch_lock CAS, interval inside CAS) or manual workflow_dispatch
+  only. Manual execute = break-glass: bypasses dispatch_lock/interval
+  ONLY, never epoch/fencing. Never race a panel/cron/discovery wave.
+- Manual doors: append-pratham.yml (confirm APPEND-PRATHAM, shard 0,
+  one topic, max_files 1..100, placeholder_head, prefetch_depth;
+  filename/inputs kept for compatibility), append-pratham-slots.yml
+  (confirm APPEND-PRATHAM-SLOTS, default off), verify-dest.yml and
+  connectivity-test.yml (READ-ONLY: dest tail, diag probe, get_me /
+  entities / newest ids / Turso SELECT counts).
+
+## Guarantees (do not weaken; tests enforce most)
+- Intent-first: ledger intent row BEFORE any Telegram send.
+  Idempotency UNIQUE(topic_root, old_msg_id) + idempotency_key.
+- Marker verify/adopt: ambiguous send -> search dest by marker +
+  fingerprint before retry. No blind retry double-post.
+- Head-of-line (HoL): manifest from pending ids before fetch;
+  first absent/wrong-topic id parks topic at that head (park_reason,
+  jittered retry_after, exit 2); strict prefix only; cursor never
+  jumps hole; other topics continue. Park pending, NEVER skip.
+- Fencing: claim fencing_token checked in same transaction as every
+  write; heartbeat; budget 45m < lease 60m < job timeout 55m.
+  Zombie shard cannot heartbeat/bulk/release/quarantine over owner.
+- Albums: grouped_id album defers whole at cap/missing head, never
+  splits; grouped run > 100 parks. Slice guard: duplicate excess vs
+  full-topic expected counts (capped slice != false alarm).
+- Placeholders: exact operator-approved head only after diag hang
+  proof, or slot flow (dummy in dest order, creator shard == editor
+  shard, edits expire ~48h, finish same day, pilot <= 50).
+  kind=placeholder, hidden from site/catalog. >2GB uses placeholder
+  path too. Never placeholder to skip a merely slow file.
+- FloodWait: flood_sleep_threshold=0, AIMD buckets
+  (getfile/savepart/send/edit/search), ordered commit pace >= 3.2s
+  in prefetch waves, cryptg required in append/slots
+  (GORI_REQUIRE_CRYPTG=1, fail closed not slow backend).
+- Exit codes: 0 ok/dry-run, 2 parked, 3 loop alarm/fencing/lease/
+  epoch mismatch, 4 config.
+
+## Sessions (exclusivity is safety-critical)
+- One process = one shard = one Telegram session. Each Actions job
+  gets ONLY TELEGRAM_SESSION_<n>, mapped to TELEGRAM_SESSION.
+  Concurrency groups gori2-shard-<n> prevent parallel same-session.
+- Same session anywhere else => AuthKeyDuplicated => session dead.
+  Bot alone serves the site; user session is not a serving path.
+- Shard 1 session = scanner (box scan). Never run shard-1 copy wave
+  while scanner holds it. Shard 0 = discovery/append waves.
+- Box: direct secrets only (dashboard/proxy breaks MTProto),
+  instabox pinned, DC port 80 on box / 443 on Actions runners.
+
+## Structure map
+.github/workflows/discovery.yml        scheduled via CF cron (contract above)
+.github/workflows/migrate.yml          manual/panel waves, 5 shard jobs
+.github/workflows/append-pratham.yml   bounded manual append, shard 0
+.github/workflows/append-pratham-slots.yml  slot parallel append, off
+.github/workflows/verify-dest.yml      read-only verify + diag probe
+.github/workflows/connectivity-test.yml read-only session proof
+src/gori_fixed/engine.py               copy engine (Transport seam)
+src/gori_fixed/ledger.py               SQLite reference ledger
+src/gori_fixed/guarantees.py           classify/verify/loop-breaker
+src/gori_fixed/guard.py                duplicate guard
+src/gori_fixed/flood_control.py        AIMD flood buckets
+src/gori_fixed/models.py               Source/DestMessage, errors
+src/gori_fixed/slots.py                placeholder-slot logic
+src/gori_deploy/cli.py                 entrypoint; dry-run DEFAULT;
+                                       no --plan-json = empty
+                                       live-read-required plan
+src/gori_deploy/telethon_adapter.py    Telethon transport, marker
+                                       verify/adopt, parallel transfer
+src/gori_deploy/turso_ledger.py        Turso HTTP ledger (production)
+src/gori_deploy/discovery.py           pure diff plan + gated apply
+src/gori_deploy/parallel_transfer.py   chunked DL/UL
+src/gori_deploy/slot_cli.py            slot phases reserve/work/rollback
+cloudflare/panel.js                    dispatch-only panel Worker
+cloudflare/cron.js                     cron/trigger dispatch Worker
+                                       (duplicated core: keep in sync)
+turso/*.sql                            APPLIED migrations + rollback;
+                                       paths kept (tests reference
+                                       turso/migration.sql); see
+                                       turso/README.md. Do not re-run.
+docs/reference/{panel,site,repair}.py  retired simulations, zero
+                                       imports, reference only
+tests/                                 fake-based, no network/secrets
+connectivity_test.py                   read-only helper (no send doors)
+requirements.txt                       telethon==1.46.0, cryptg==0.6.1
+
+## Secrets (names only)
+Actions: TELEGRAM_SESSION_0..4, TELEGRAM_API_ID, TELEGRAM_API_HASH,
+OLD_CHAT_ID, NEW_CHAT_ID, BOT_TOKEN, TURSO_URL, TURSO_DB_TOKEN.
+Variable (not secret): vars.EXPECTED_DB_EPOCH=gori-2026-12-23-1.
+Workers: TURSO_URL, TURSO_DB_TOKEN, EXPECTED_DB_EPOCH, GH_TOKEN_GORI,
+GH_REPO, ADMIN_PROXY_SECRET, CRON_ENABLED, CRON_DRY_RUN,
+MIN_DISPATCH_INTERVAL_SEC.
+Rules: values only in Actions secrets / CF bindings / box direct
+store; never in repo, chat, logs, dispatch inputs, or run: text.
+Dry-run gets NO secret values (conditional env). NO log artifact.
+cli.log() redacts secrets + hashes captions/filenames/titles.
+Shared-token risk: BOT_TOKEN/TURSO_DB_TOKEN/API_HASH shared across
+shard jobs (GitHub cannot scope per job) — see README-DEPLOY.md.
+Forbidden bindings/doors: D1 DB, PANEL_PASSWORD, MIGRATE_KEY,
+WORKER_URL, shared TELEGRAM_SESSION for copy waves.
+
+## Run tests
+PYTHONPATH=src python3 -m unittest discover -s tests
+PYTHONPATH=src python3 -m unittest tests.test_b5_b6 tests.test_cli tests.test_workflow_and_workers
+Dry-run: PYTHONPATH=src python3 -m gori_deploy.cli --shard 0 --pilot 10
+  (empty live-read-required plan; --plan-json FILE for offline plan;
+  --discover-plan SNAPSHOT.json prints pure discovery diff, writes 0)
+
+## Quotas (recheck live)
+InstaBox egress 100 GiB/month/account (watch/download/seek/upload
+count on every route; ingress free). Actions wave budget 45m.
+Turso: +1 stats write per uploads write (lane-C triggers).
+Telegram FloodWait obeyed, never bypassed.
+
+## Rollback / freeze (in order)
+1. Disable discovery.yml workflow in Actions.
+2. Set cron Worker schedules to [] (and unset CRON_ENABLED).
+3. Disable migrate.yml if no wave may start.
+Site/ledger keep serving. Worker rollback = previous CF version;
+never re-add D1/PANEL_PASSWORD. dispatch_lock self-expires 600s;
+manual clear only fenced by seen token. Data: ledger join identifies
+keep-copy (site-linked wins) before any delete; structure rollback
+turso/rollback.sql + turso/lane_c_rollback.sql.
+
+## Held owner decisions (do not act unasked)
+- Retry 2 dead placeholders if source hang clears.
+- ssccourses phone retest (login-while-asleep, playback) — not fully
+  done until owner phone passes.
+- Make repo private (public now; logs redacted for it).
+- Egress-meter secret not yet added by owner.
+- Discovery scope beyond pilot 200 / twice-daily; any migrate schedule.
+- Session rotation / further deletions: owner approval first,
+  list exactly what goes before deleting.

@@ -112,7 +112,8 @@ from gori_fixed.models import (AmbiguousSendError, DefiniteSendError,
                                PreparedHandleExpiredError, SourceMessage,
                                fingerprint_for, sanitize_file_name)
 
-__all__ = ["TelethonTransport", "MissingEnvError", "force_dc_port",
+__all__ = ["TelethonTransport", "MissingEnvError",
+           "SourceScanIncomplete", "force_dc_port",
            "crypto_backend", "PreparedFile",
            "session_hash", "fingerprint_profile",
            "force_dc_port_80",
@@ -130,6 +131,18 @@ _DEFINITE_HINTS = ("forbidden", "invalid", "empty", "toolarge", "too_large",
                    "authorrequired", "messageauthorrequired",
                    "edittimeexpired", "messageedittimeexpired",
                    "topicdeleted", "messagetoolong", "message_too_long")
+
+
+class SourceScanIncomplete(RuntimeError):
+    """A source enumeration could not be proven complete (paging cap
+    hit with a full last page, or the server count exceeds what was
+    collected). Discovery must fail closed on this: a partial topic
+    list planned/applied as if complete would silently miss topics."""
+
+
+# Injectable sleep for bounded flood retries in discovery reads;
+# tests replace this instead of really sleeping.
+_sleep = time.sleep
 
 
 class MissingEnvError(ValueError):
@@ -2506,7 +2519,7 @@ class TelethonTransport:
         client = self._require_client()
         wanted = self._effective_title(title)
         topics = self._list_forum_topics()
-        return [tid for tid, ttitle, _closed, _rand in topics
+        return [tid for tid, ttitle, _closed, _rand, _top in topics
                 if ttitle == wanted]
 
     def find_topic_by_random_id(self, random_id: int):
@@ -2528,7 +2541,7 @@ class TelethonTransport:
                     return result
                 return None
             try:
-                for tid, _title, _closed, rand in self._list_forum_topics():
+                for tid, _title, _closed, rand, _top in self._list_forum_topics():
                     if rand is not None and rand == random_id:
                         return tid
             except Exception:
@@ -2582,45 +2595,182 @@ class TelethonTransport:
         except Exception as exc:
             raise _map_send_error(exc, phase="create_topic") from None
 
-    def _list_forum_topics(self):
-        """[(topic_id, title, closed, random_id)] via high-level client
-        methods when present, else raw GetForumTopicsRequest paging."""
+    def _list_forum_topics(self, chat_id=None):
+        """[(topic_id, title, closed, random_id, top_message)] via
+        high-level client methods when present, else raw
+        GetForumTopicsRequest paging. ``chat_id=None`` is the dest
+        chat (the historical behaviour, unchanged); discovery passes
+        the source chat explicitly. The no-argument client-method
+        fallback is dest-only: for the source chat it could silently
+        return dest topics, so a source listing that cannot be scoped
+        to the source chat falls through to the raw request instead."""
         client = self._require_client()
         force_dc_port(client, self.dc_port)
+        chat = self.dest_chat_id if chat_id is None else chat_id
         for name in ("get_forum_topics", "list_topics", "find_topics"):
             func = getattr(client, name, None)
             if not callable(func):
                 continue
+            if name == "find_topics":
+                continue    # title-filtered; not a full listing
             try:
-                if name == "find_topics":
-                    continue    # title-filtered; not a full listing
-                result = self._call(func, self.dest_chat_id, phase="read")
+                result = self._call(func, chat, phase="read")
             except TypeError:
+                if chat_id is not None:
+                    break   # unscoped listing: raw request or nothing
                 result = self._call(func, phase="read")
+            except Exception as exc:
+                flood = _flood_seconds(exc)
+                if flood is not None:
+                    raise FloodWaitError(flood) from None
+                raise
             return [_topic_tuple(t) for t in _as_list(result)
                     if _topic_tuple(t)[0]]
-        return self._list_forum_topics_raw()
+        return self._list_forum_topics_raw(chat_id=chat_id)
 
-    def _list_forum_topics_raw(self):
+    def _list_forum_topics_raw(self, chat_id=None):
+        """GetForumTopicsRequest paging. Dest (chat_id=None) keeps the
+        historical offsets exactly. Source paging additionally uses
+        each page's last top_message as offset_id when present, dedupes
+        across pages, and refuses (SourceScanIncomplete) rather than
+        returning a list it cannot prove complete: paging cap hit on
+        a full page, a page with no new topics before the end, or a
+        server count larger than what was collected."""
         from telethon.tl import functions  # lazy import, live-proof gap
         client = self._require_client()
-        topics, offset_topic, offset_id = [], 0, 0
-        for _page in range(20):
+        chat = self.dest_chat_id if chat_id is None else chat_id
+        source = chat_id is not None
+        topics, seen = [], set()
+        offset_topic, offset_id = 0, 0
+        server_count = None
+        max_pages = 50 if source else 20
+        for _page in range(max_pages):
             request = functions.channels.GetForumTopicsRequest(
-                channel=self.dest_chat_id, offset_date=0,
+                channel=chat, offset_date=0,
                 offset_id=offset_id, offset_topic=offset_topic, limit=100)
-            result = self._call(client, request, phase="read")
+            try:
+                result = self._call(client, request, phase="read")
+            except Exception as exc:
+                flood = _flood_seconds(exc)
+                if flood is not None:
+                    raise FloodWaitError(flood) from None
+                raise
+            count = _as_int(_get(result, "count"))
+            if count > 0:
+                server_count = count
             batch = [_topic_tuple(t)
                      for t in _as_list(_get(result, "topics"))]
             batch = [t for t in batch if t[0]]
             if not batch:
                 break
-            topics.extend(batch)
+            fresh = [t for t in batch if t[0] not in seen]
+            if source and not fresh:
+                raise SourceScanIncomplete(
+                    "source forum-topic paging returned no new topics "
+                    f"after {len(topics)} collected; refusing a "
+                    "possibly partial topic list")
+            for t in fresh:
+                seen.add(t[0])
+            topics.extend(fresh if source else batch)
             if len(batch) < 100:
                 break
             offset_topic = batch[-1][0]
-            offset_id = batch[-1][0]
+            # Dest keeps its historical offset_id (topic id). Source
+            # prefers the last top_message, the documented cursor.
+            offset_id = (batch[-1][4] if source and batch[-1][4]
+                         else batch[-1][0])
+        else:
+            if source:
+                raise SourceScanIncomplete(
+                    f"source forum-topic paging hit the {max_pages}-page "
+                    "cap on a full page; topic list may be partial, "
+                    "refusing")
+        if source and server_count is not None \
+                and server_count > len(topics):
+            raise SourceScanIncomplete(
+                f"source forum-topic count {server_count} exceeds "
+                f"{len(topics)} collected; refusing a partial list")
         return topics
+
+    # ------------------------------------------------- discovery source read
+    def list_source_topics(self):
+        """All SOURCE forum topics as discovery dicts:
+        [{topic_root, title, closed, top_msg}]. Read-only; no
+        allowlist check (discovery exists to find unmapped topics).
+        Raises FloodWaitError / SourceScanIncomplete when the list
+        cannot be proven complete -- caller fails closed."""
+        if self.source_chat_id is None:
+            raise DefiniteSendError(
+                "no source chat configured for discovery",
+                meta={"phase": "config"})
+        return [{"topic_root": tid, "title": title, "closed": closed,
+                 "top_msg": top}
+                for tid, title, closed, _rand, top
+                in self._list_forum_topics(chat_id=self.source_chat_id)]
+
+    def iter_source_topic_messages(self, topic_root, min_id=0,
+                                   limit=5000):
+        """Bounded source-topic scan above ``min_id`` (exclusive),
+        oldest first. Returns {"messages": [{topic_root, old_msg_id,
+        media_kind, grouped_id, size}], "truncated": bool,
+        "foreign_ids": [...]}. ``truncated`` is True when more than
+        ``limit`` messages exist above min_id (one extra is probed);
+        the caller must refuse to apply a truncated scan. Captions /
+        file names are never extracted here (public-log hygiene).
+        FloodWait is slept through boundedly (<=3 retries, <=300s
+        total, never a single wait over 120s); beyond that it
+        propagates as FloodWaitError and the scan parks."""
+        if isinstance(topic_root, bool) or not isinstance(topic_root, int) \
+                or topic_root <= 0:
+            raise ValueError("topic_root must be a positive int")
+        if isinstance(min_id, bool) or not isinstance(min_id, int) \
+                or min_id < 0:
+            raise ValueError("min_id must be an int >= 0")
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not 1 <= limit <= 10000:
+            raise ValueError("limit must be an int in 1..10000")
+        client = self._require_client()
+        force_dc_port(client, self.dc_port)
+        raw_msgs, flood_slept = None, 0.0
+        for _attempt in range(4):
+            try:
+                raw_msgs = self._collect(
+                    client.iter_messages, self.source_chat_id,
+                    limit=limit + 1, min_id=min_id,
+                    reply_to=topic_root, reverse=True)
+                break
+            except Exception as exc:
+                flood = exc.seconds if isinstance(exc, FloodWaitError) \
+                    else _flood_seconds(exc)
+                if flood is None:
+                    raise
+                if _attempt >= 3 or flood > 120 \
+                        or flood_slept + flood > 300:
+                    raise FloodWaitError(flood) from None
+                flood_slept += flood
+                _sleep(flood + 1)
+        messages, foreign, seen = [], [], set()
+        for msg in raw_msgs or []:
+            if msg is None:
+                continue
+            old = _as_int(_get(msg, "id"))
+            if old <= min_id or old in seen:
+                continue
+            seen.add(old)
+            top = _topic_id_of(msg)
+            if top is not None and top != topic_root and old != topic_root:
+                foreign.append(old)     # IDOR: never plan under here
+                continue
+            fields = extract_message_fields(msg)
+            messages.append({
+                "topic_root": topic_root, "old_msg_id": old,
+                "media_kind": fields["media_kind"],
+                "grouped_id": fields["grouped_id"],
+                "size": fields["size"]})
+        messages.sort(key=lambda m: m["old_msg_id"])
+        truncated = len(messages) > limit
+        return {"messages": messages[:limit], "truncated": truncated,
+                "foreign_ids": sorted(foreign)}
 
     # ------------------------------------------------------------------ delete
     def delete_messages(self, dest_topic_id, new_msg_ids) -> dict:
@@ -2664,17 +2814,41 @@ def _as_list(result):
 
 
 def _topic_tuple(topic):
+    """(topic_id, title, closed, random_id, top_message). Closed is
+    a real bool (anything unprovable reads False = open = excluded by
+    discovery, fail closed); top_message is the topic's newest
+    message id or None when the listing does not carry it."""
     if isinstance(topic, (list, tuple)) and topic:
         tid = _as_int(topic[0])
         title = topic[1] if len(topic) > 1 else ""
-        return (tid, title if isinstance(title, str) else "", False, None)
-    tid = _as_int(_get(topic, "id", "topic_id", "message_id"))
-    title = _get(topic, "title", "name") or ""
-    closed = _get(topic, "closed", "is_closed")
-    rand = _get(topic, "random_id")
+        closed = topic[2] if len(topic) > 2 else False
+        rand = topic[3] if len(topic) > 3 else None
+        top = topic[4] if len(topic) > 4 else None
+        return (tid, title if isinstance(title, str) else "",
+                bool(closed) if isinstance(closed, bool) else False,
+                rand if isinstance(rand, int)
+                and not isinstance(rand, bool) else None,
+                _as_int(top) or None)
+    if isinstance(topic, dict):
+        tid = _as_int(_get(topic, "topic_root", "id", "topic_id",
+                           "message_id"))
+        title = _get(topic, "title", "name") or ""
+        closed = _get(topic, "closed", "is_closed")
+        rand = _get(topic, "random_id")
+        top = _get(topic, "top_msg", "top_message")
+    else:
+        tid = _as_int(_get(topic, "id", "topic_id", "message_id"))
+        title = _get(topic, "title", "name") or ""
+        closed = _get(topic, "closed", "is_closed")
+        rand = _get(topic, "random_id")
+        top = _get(topic, "top_message", "top_msg")
+    if top is not None and not isinstance(top, int):
+        top = _get(top, "id")   # some shapes carry the Message itself
     return (tid, title if isinstance(title, str) else "",
             bool(closed) if isinstance(closed, bool) else False,
-            rand if isinstance(rand, int) else None)
+            rand if isinstance(rand, int)
+            and not isinstance(rand, bool) else None,
+            _as_int(top) or None)
 
 
 def _extract_topic_id(result, _depth=0):

@@ -12,12 +12,14 @@ Safety contract (pre-start audit B2, 2026-12-23):
   out. It writes nothing, opens nothing, needs no env/network.
 * The CLI ``--discover-plan <snapshot.json>`` prints the plan and
   writes NOTHING (no Turso, no Telegram, no sends).
-* ``apply_plan`` is the only write path and is library-only on
-  purpose: it is NOT wired into ``--execute`` (678-only v1 stays the
-  default scope) and NOT exposed as a CLI flag until the epoch door
-  (audit B3) lands, so discovery cannot become a second ungated prod
-  write door. It refuses unless the caller passes an env containing
-  ``GORI_DISCOVERY_APPLY_CONFIRM=1``.
+* ``apply_plan`` is the only write path. It is NOT wired into
+  ``--execute``; the daily door is the separate CLI
+  ``--discover-live --discover-apply`` (snapshot.py producer +
+  epoch assert + dispatch lock around apply, cli.py), which sets
+  ``GORI_DISCOVERY_APPLY_CONFIRM=1`` only on an explicit
+  dry_run=false. ``apply_plan`` itself refuses unless the caller
+  passes an env containing that confirm, so no other caller can
+  turn discovery into an ungated prod write door.
 * Apply inserts are idempotent (``INSERT OR IGNORE`` on
   ``(topic_root, old_msg_id)``): re-running a plan inserts 0 new
   rows. Settled rows are never touched; a discovered id that already
@@ -38,10 +40,19 @@ Snapshot shapes (JSON-friendly dicts):
 
     source_topics:   [{topic_root, title, closed, top_msg?}]
     source_messages: [{topic_root, old_msg_id, media_kind?/kind?,
-                       grouped_id?, fingerprint?}]
+                       grouped_id?, size?, fingerprint?}]
     ledger_topics:   [{topic_root, title, closed, allowed?, skip?,
-                       held?, dest_topic_id?, top_msg?, cursor?}]
+                       held?, dest_topic_id?, top_msg?, cursor?,
+                       known_max?, pending_count?}]
     ledger_uploads:  [{topic_root, old_msg_id, status, fingerprint?}]
+
+Incremental snapshots (snapshot.py) only carry source messages
+above each topic's known watermark and ledger rows above that
+watermark, so "no media in this snapshot" does NOT mean "empty
+topic": a known topic with history (known_max / ledger top_msg /
+source top_msg beyond the root, or pending rows) and no new media
+is a no-op, never an empty-topic park. Only a topic with no
+history anywhere parks as empty.
 
 ``media_kind`` values are the guarantees kinds (photo/video/document/
 audio/voice/sticker/animation/poll/text/service/placeholder/unknown).
@@ -128,10 +139,12 @@ def plan_discovery(source_topics, source_messages,
                               f"kind {per[old]['media_kind']!r} vs "
                               f"{kind!r}; first wins, park for review"})
             continue
+        size = m.get("size")
         per[old] = {"topic_root": root, "old_msg_id": old,
                     "media_kind": kind,
                     "grouped_id": m.get("grouped_id")
-                    if _pos_int(m.get("grouped_id")) else None}
+                    if _pos_int(m.get("grouped_id")) else None,
+                    "size": size if _pos_int(size) else 0}
 
     plan = {"new_topics": [], "new_media": [],
             "empty_closed_topics_park": [], "renamed": [],
@@ -184,6 +197,20 @@ def plan_discovery(source_topics, source_messages,
 
         if led is None:
             if not media:
+                if _pos_int(src.get("top_msg")) \
+                        and src["top_msg"] > root:
+                    # Source says messages exist but the scan found
+                    # none (all deleted, or a scan hole): fail
+                    # closed, do not record it as a known-empty
+                    # topic and do not plan anything.
+                    plan["excluded"].append({
+                        "topic_root": root, "title": title,
+                        "reason": "source_top_but_no_messages",
+                        "detail": "new closed topic top_msg is past "
+                                  "the root but no source messages "
+                                  "were scanned; fail closed",
+                        "top_msg": src["top_msg"]})
+                    continue
                 plan["empty_closed_topics_park"].append({
                     "topic_root": root, "title": title, "is_new": True,
                     "reason": "empty_closed_topic",
@@ -211,7 +238,51 @@ def plan_discovery(source_topics, source_messages,
                     "topic_root": root, "top_msg": top_msg,
                     "old_top_msg": led.get("top_msg")})
             if not media:
-                if pending_ids.get(root):
+                # Incremental snapshots carry only messages above the
+                # watermark: no media here usually means "nothing
+                # new", NOT "empty topic". History anywhere (known
+                # rows, pending count, ledger/source top past the
+                # root) makes this a no-op; parking a live mapped
+                # topic as empty would stall its copy wave.
+                pending_n = len(pending_ids.get(root) or ()) \
+                    or (led.get("pending_count")
+                        if _pos_int(led.get("pending_count")) else 0)
+                # Source top past the watermark but the scan found
+                # nothing: messages were deleted before discovery
+                # (or a scan hole). Fail closed and visible; never
+                # park as empty, never invent pending ids.
+                watermark = led.get("known_max") \
+                    if _pos_int(led.get("known_max")) else root
+                if _pos_int(src.get("top_msg")) \
+                        and src["top_msg"] > watermark \
+                        and _truthy(src.get("incremental")):
+                    plan["excluded"].append({
+                        "topic_root": root, "title": title,
+                        "reason": "source_top_but_no_messages",
+                        "detail": "source top_msg is past the known "
+                                  "watermark but no source messages "
+                                  "were scanned; fail closed",
+                        "top_msg": src["top_msg"],
+                        "watermark": watermark})
+                    continue
+                # "Nothing new" is only proven by history markers
+                # (known_max / a top_msg past the root). A plain
+                # full snapshot with no media keeps the old
+                # meaning: source is empty. An incremental topic
+                # with no history anywhere is genuinely empty and
+                # parks below.
+                nothing_new = bool(
+                    (_pos_int(led.get("known_max"))
+                     and led["known_max"] > root)
+                    or (_pos_int(led.get("top_msg"))
+                        and led["top_msg"] > root)
+                    or (_pos_int(src.get("top_msg"))
+                        and src["top_msg"] > root))
+                source_emptied = _pos_int(src.get("top_msg")) \
+                    and src["top_msg"] <= root
+                if nothing_new and not (source_emptied and pending_n):
+                    continue    # nothing new; rename/update stand
+                if pending_n:
                     plan["excluded"].append({
                         "topic_root": root, "title": title,
                         "reason": "source_empty_but_pending",
@@ -219,7 +290,7 @@ def plan_discovery(source_topics, source_messages,
                                   "ledger still has pending rows; "
                                   "missing-head territory, discovery "
                                   "must not park/delete them",
-                        "pending_count": len(pending_ids[root])})
+                        "pending_count": pending_n})
                 else:
                     plan["empty_closed_topics_park"].append({
                         "topic_root": root, "title": title,
@@ -239,6 +310,7 @@ def plan_discovery(source_topics, source_messages,
                 "topic_root": root, "old_msg_id": m["old_msg_id"],
                 "media_kind": m["media_kind"],
                 "grouped_id": m["grouped_id"],
+                "size": m["size"],
                 "status": "pending",
                 "is_new_topic": led is None})
 
@@ -255,8 +327,58 @@ def plan_discovery(source_topics, source_messages,
     return plan
 
 
+OVERSIZE_BYTES = 2 * 1024 ** 3   # >2GiB: recorded, engine decides
+
+
+def plan_report(plan):
+    """Redacted operator report for a plan: counts, per-topic new
+    media (count / kinds / bytes / oversize), held new topics,
+    renames, exclusions, conflicts. Topic roots and numbers only --
+    no titles, captions or file names, so it is safe to log verbatim
+    on the public repo. Pure; writes nothing."""
+    per_topic = {}
+    kinds_total, total_bytes, oversize = {}, 0, 0
+    for m in plan.get("new_media", []):
+        entry = per_topic.setdefault(m["topic_root"], {
+            "topic_root": m["topic_root"], "new_count": 0,
+            "bytes": 0, "kinds": {}, "oversize_count": 0,
+            "is_new_topic": bool(m.get("is_new_topic"))})
+        size = m.get("size") if _pos_int(m.get("size")) else 0
+        entry["new_count"] += 1
+        entry["bytes"] += size
+        entry["kinds"][m["media_kind"]] = \
+            entry["kinds"].get(m["media_kind"], 0) + 1
+        kinds_total[m["media_kind"]] = \
+            kinds_total.get(m["media_kind"], 0) + 1
+        total_bytes += size
+        if size > OVERSIZE_BYTES:
+            entry["oversize_count"] += 1
+            oversize += 1
+    return {
+        "counts": dict(plan.get("counts") or {}),
+        "new_media_bytes": total_bytes,
+        "oversize_count": oversize,
+        "kinds": kinds_total,
+        "per_topic": [per_topic[r] for r in sorted(per_topic)],
+        "new_topics_held": [t["topic_root"]
+                            for t in plan.get("new_topics", [])],
+        "empty_park": [t["topic_root"] for t in
+                       plan.get("empty_closed_topics_park", [])],
+        "renamed": [t["topic_root"] for t in plan.get("renamed", [])],
+        "excluded": [{"topic_root": e["topic_root"],
+                      "reason": e.get("reason", "")}
+                     for e in plan.get("excluded", [])],
+        "conflicts": [{"topic_root": c.get("topic_root"),
+                       "old_msg_id": c.get("old_msg_id"),
+                       "reason": c.get("reason", "")}
+                      for c in plan.get("conflicts", [])],
+        "writes": 0,
+    }
+
+
 def apply_plan(ledger, plan, env=None, now=None):
-    """Gated apply. Library-only; never called by --execute.
+    """Gated apply; never called by --execute (daily door is
+    --discover-live --discover-apply in cli.py).
 
     Requires env[GORI_DISCOVERY_APPLY_CONFIRM] == "1" (separate from
     GORI_EXECUTE_CONFIRM: approving a copy run must not silently

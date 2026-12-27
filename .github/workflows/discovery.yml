@@ -1,0 +1,175 @@
+# Gori died daily discovery + copy wave -- shard 0 ONLY, one job.
+#
+# Timer: the Cloudflare cron Worker (02:30 + 14:30 UTC) sends
+# repository_dispatch type "discovery" with client_payload
+# {dry_run: false}; there is deliberately NO schedule trigger here
+# (the Worker owns the clock, the dispatch_lock CAS and the epoch
+# check before dispatch). workflow_dispatch is the manual door:
+# dry_run defaults true (live scan + redacted plan report,
+# writes=0); dry_run=false applies discovery, then runs one
+# shard-0 copy wave in the SAME job, sequentially, so the shard-0
+# session is never used by two processes at once. Concurrency group
+# gori2-shard-0 is shared with migrate shard 0 / append pilots.
+#
+# Secrets: unlike migrate.yml's snapshot dry-run, a discovery
+# dry-run is a REAL read (source topics/messages + ledger), so the
+# discovery step receives the shard-0 session and read secrets in
+# both modes; writes stay gated by GORI_DISCOVERY_APPLY_CONFIRM=1,
+# set in shell only when dry_run=false, plus EXPECTED_DB_EPOCH from
+# the repository variable (never from the dispatch payload) and the
+# dispatch lock around apply. BOT_TOKEN and GORI_EXECUTE_CONFIRM
+# exist only on the wave step, which runs only when dry_run=false
+# and pending_after > 0. No other shard session is present.
+#
+# Exit contract: discovery 0 ok / 2 scan parked (flood, truncated,
+# incomplete -- nothing applied, wave skipped) / 3 epoch or lock
+# conflict / 4 config. Wave exit 2 (parked head) is success-with-
+# park; exit 3/4 fail the job. Budget 45m < lease 60m; job timeout
+# 55m also covers the discovery scan, so a long scan eats wave
+# headroom (lease fencing still protects correctness).
+# B6 (public repo): no log artifact; secrets are step env only,
+# masked before use; discovery logs carry roots/counts/bytes/kinds
+# only, never titles/captions/file names.
+# Action refs pinned to full SHAs (same as migrate.yml).
+
+name: discovery
+
+on:
+  repository_dispatch:
+    types: [discovery]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry-run (live scan + plan report, writes=0). Uncheck ONLY for apply + copy wave."
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  discovery-shard-0:
+    name: discovery + wave (shard 0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
+    env:
+      # Untrusted dispatch values enter ONLY as env, never in run: text.
+      # format() keeps boolean false as the string 'false' (a bare ||
+      # would swallow it and silently force dry-run). Missing payload
+      # value -> empty -> shell defaults to dry-run true.
+      DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      # Epoch ONLY from the repository variable. A client_payload
+      # epoch is deliberately never read: payload cannot override it.
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner: open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
+    steps:
+      - name: Validate dispatch inputs
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          dry_run="${DRY_RUN_RAW:-true}"
+          [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
+          if [ "$dry_run" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH repository variable required for apply (fail closed)"; exit 1; fi
+          echo "DRY_RUN=$dry_run" >> "$GITHUB_ENV"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "validated discovery dry_run=$dry_run shard=0"
+
+      # actions/checkout v7.0.1 (pinned full SHA)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-python v7.1.0 (pinned full SHA)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python - <<'PY'
+          import cryptg
+          import telethon
+          try:
+              from telethon.crypto import aes as _aes
+              _backend = "cryptg" if getattr(_aes, "cryptg", None) is not None else "cryptg-importable"
+          except Exception:
+              _backend = "cryptg-importable"
+          print(f"crypto_backend={_backend} telethon={telethon.__version__}")
+          assert hasattr(cryptg, "encrypt_ige") and hasattr(cryptg, "decrypt_ige"), "cryptg missing AES-IGE"
+          PY
+
+      - name: Discovery scan/plan/apply (shard 0 session only)
+        id: discovery
+        shell: bash
+        env:
+          # Shard 0 session only; needed in both modes because even
+          # the dry-run is a live read. No BOT_TOKEN here: discovery
+          # never sends.
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_0 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH \
+              OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          args=(--shard 0 --discover-live)
+          if [ "$DRY_RUN" = "false" ]; then
+            # Apply ONLY on explicit dry_run=false. The confirm flag
+            # is set here, from the validated value, never by payload.
+            export GORI_DISCOVERY_APPLY_CONFIRM=1
+            args+=(--discover-apply)
+          fi
+          PYTHONPATH=src python -m gori_deploy.cli "${args[@]}"
+
+      - name: Copy wave (shard 0, only after apply with pending work)
+        if: ${{ steps.validate.outputs.dry_run == 'false' && steps.discovery.outputs.pending_after != '' && steps.discovery.outputs.pending_after != '0' }}
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.TELEGRAM_SESSION_0 || '' }}
+          TELEGRAM_API_ID: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.TELEGRAM_API_HASH || '' }}
+          BOT_TOKEN: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.BOT_TOKEN || '' }}
+          OLD_CHAT_ID: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.OLD_CHAT_ID || '' }}
+          NEW_CHAT_ID: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.NEW_CHAT_ID || '' }}
+          TURSO_URL: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.TURSO_URL || '' }}
+          TURSO_DB_TOKEN: ${{ ((github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'repository_dispatch' && (github.event.client_payload.dry_run == false || github.event.client_payload.dry_run == 'false'))) && secrets.TURSO_DB_TOKEN || '' }}
+        run: |
+          set -uo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH \
+              BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          export GORI_EXECUTE_CONFIRM=1
+          set +e
+          PYTHONPATH=src python -m gori_deploy.cli --shard 0 --execute \
+            --pilot 200 --budget-minutes 45 --lease-minutes 60
+          code=$?
+          set -e
+          if [ "$code" = "2" ]; then
+            echo "copy wave parked at a head (exit 2): success-with-park, retry next cycle"
+            exit 0
+          fi
+          exit "$code"

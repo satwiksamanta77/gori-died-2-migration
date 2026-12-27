@@ -2157,6 +2157,85 @@ class TursoLedger:
             "'sent_unverified', 'parked', 'pending', 'failed') "
             "ORDER BY old_msg_id LIMIT ?", (topic_root, limit)).rows
 
+    # -- discovery reads (daily producer; additive, read-only) -------------
+    # Rows-read discipline: topics are ~126 rows; every uploads probe
+    # below is an indexed seek per topic (unique (topic_root,
+    # old_msg_id) for MAX/known-ids, (topic_root, status, old_msg_id)
+    # for unsettled counts). Nothing scans the ~75k uploads table and
+    # no caption/file_name column is ever selected here.
+    def discovery_topics(self):
+        """All ledger topics, light columns, for the discovery diff."""
+        return self.client.execute(
+            f"SELECT {_TOPIC_COLS} FROM topics ORDER BY old_root").rows
+
+    def discovery_watermarks(self):
+        """{topic_root: {max_old_msg_id, unsettled_count,
+        pending_count}} via per-topic correlated index seeks (MAX is
+        the last entry of the (topic_root, old_msg_id) index; the
+        counts seek (topic_root, status, ...)). Topics with no
+        uploads get max None / counts 0."""
+        rows = self.client.execute(
+            "SELECT t.old_root AS topic_root, "
+            "(SELECT MAX(u.old_msg_id) FROM uploads u "
+            "WHERE u.topic_root = t.old_root) AS max_old_msg_id, "
+            "(SELECT COUNT(*) FROM uploads u "
+            "WHERE u.topic_root = t.old_root AND u.status IN "
+            "('intent', 'sent_unverified', 'parked', 'pending', "
+            "'failed')) AS unsettled_count, "
+            "(SELECT COUNT(*) FROM uploads u "
+            "WHERE u.topic_root = t.old_root "
+            "AND u.status = 'pending') AS pending_count "
+            "FROM topics t ORDER BY t.old_root").rows
+        return {r["topic_root"]: {
+            "max_old_msg_id": r["max_old_msg_id"],
+            "unsettled_count": r["unsettled_count"] or 0,
+            "pending_count": r["pending_count"] or 0} for r in rows}
+
+    def discovery_known_ids(self, scanned):
+        """Existing upload rows strictly above each scanned topic's
+        watermark: ``scanned`` is {topic_root: watermark}. This is
+        the only known-ids read the incremental plan needs -- ids at
+        or below the watermark are never re-scanned from source, so
+        their rows are never loaded. Chunked OR-of-seeks, each branch
+        an index range on (topic_root, old_msg_id)."""
+        items = []
+        for root, watermark in sorted((scanned or {}).items()):
+            _pos_int("topic_root", root)
+            if isinstance(watermark, bool) \
+                    or not isinstance(watermark, int) or watermark < 0:
+                raise ValueError("watermark must be an int >= 0")
+            items.append((root, watermark))
+        out = []
+        for i in range(0, len(items), 50):
+            chunk = items[i:i + 50]
+            where = " OR ".join(
+                "(topic_root = ? AND old_msg_id > ?)" for _ in chunk)
+            args = tuple(v for pair in chunk for v in pair)
+            out.extend(self.client.execute(
+                "SELECT topic_root, old_msg_id, status FROM uploads "
+                f"WHERE {where} ORDER BY topic_root, old_msg_id",
+                args).rows)
+        return out
+
+    def discovery_pending_mapped_count(self, now=None):
+        """Unsettled rows in mapped closed topics (closed + not
+        skipped + dest mapping) whose retry time has elapsed -- the
+        pending_after signal for running a copy wave. Parked rows
+        still inside their backoff do not count, so a parked head
+        alone does not trigger a wave every day."""
+        now = time.time() if now is None else _finite("now", now)
+        row = self._one(
+            "SELECT COUNT(*) AS n FROM uploads u "
+            "JOIN topics t ON t.old_root = u.topic_root "
+            "WHERE t.closed = 1 AND t.skip = 0 "
+            "AND t.new_topic_id IS NOT NULL "
+            "AND u.status IN ('intent', 'sent_unverified', 'parked', "
+            "'pending', 'failed') "
+            "AND (u.retry_after IS NULL OR u.retry_after <= ?) "
+            "AND (t.retry_after IS NULL OR t.retry_after <= ?)",
+            (now, now))
+        return int(row["n"]) if row else 0
+
 
 # --------------------------------------------------------------------------
 # Migration runner (mirrors ../../turso/migration.sql)

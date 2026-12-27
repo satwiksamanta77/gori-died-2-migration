@@ -33,17 +33,18 @@ class TestB5DoorsRetired(unittest.TestCase):
                     "tests/test_session_test.py"):
             self.assertFalse((DEPLOY / rel).exists(), rel)
 
-    def test_only_migrate_connectivity_and_pilot_workflows(self):
-        # GATE4: pilot.yml added (dispatch-only, confirm PILOT10,
-        # hard-coded shard 0 / Pratham 10; see test_pilot_workflow).
-        # No send/delete test door returns with it.
+    def test_only_known_workflows(self):
+        # pilot.yml + lane-a.yml retired 2026-12-27 (one-off doors;
+        # append/migrate/discovery are the live paths). No send/delete
+        # test door returns. discovery.yml is added by its own lane:
+        # allow it, require everything else exactly.
         names = sorted(p.name for p in
                        (DEPLOY / ".github/workflows").glob("*.yml"))
         # verify-dest.yml: read-only dest tail, shard2, no send door.
-        self.assertEqual(names, ["append-pratham-slots.yml", "append-pratham.yml",
-                          "connectivity-test.yml", "lane-a.yml",
-                                 "migrate.yml", "pilot.yml",
-                                 "verify-dest.yml"])
+        base = ["append-pratham-slots.yml", "append-pratham.yml",
+                "connectivity-test.yml", "migrate.yml",
+                "verify-dest.yml"]
+        self.assertIn(names, (base, sorted(base + ["discovery.yml"])))
         vd = (DEPLOY / ".github/workflows/verify-dest.yml").read_text()
         self.assertIn("--mode dest-topic", vd)
         self.assertNotIn("dry_run", vd)
@@ -78,12 +79,12 @@ class TestB5DoorsRetired(unittest.TestCase):
         plan = json.loads(buf.getvalue())
         self.assertEqual((plan["sends"], plan["writes"]), (0, 0))
 
-    def test_no_send_delete_workflow_except_disabled_migrate(self):
+    def test_no_send_delete_workflow_except_migrate_discovery(self):
         for name in ("connectivity-test.yml",):
             y = read(f".github/workflows/{name}")
             self.assertNotIn("send", y.lower().replace("no send", ""))
         migrate = read(".github/workflows/migrate.yml")
-        self.assertIn("disabled_manually", migrate)
+        self.assertIn("discovery.yml", migrate)
         self.assertNotRegex(migrate, r"(?m)^\s*schedule:")
 
 
@@ -216,22 +217,8 @@ class TestDiagProbeReadOnly(unittest.TestCase):
         self.assertIn("--mode diag-probe --shard 2", vd)
 
 
-class TestLaneAPlaceholder(unittest.TestCase):
-    """Lane A: forced placeholder + lane-a workflow guards."""
-
-    def test_lane_a_workflow_hard_coded(self):
-        y = read(".github/workflows/lane-a.yml")
-        for needle in ("BACKUP-EDIT-TEST", "PLACEHOLDER-64503",
-                       "APPEND-UP-POLICE", "APPEND-DOUBT",
-                       "--placeholder-head 64503", "--topic 61731",
-                       "--topic 60985", "--topic 93448",
-                       "TELEGRAM_SESSION_0", "TELEGRAM_SESSION_2",
-                       "doubt-skip --set 0", "doubt-skip --set 1"):
-            self.assertIn(needle, y)
-        # Dry-run gets no secrets.
-        for ln in y.splitlines():
-            if "secrets." in ln:
-                self.assertIn("dry_run == false", ln, ln)
+class TestPlaceholderHead(unittest.TestCase):
+    """Forced-placeholder guards (lane-a workflow retired)."""
 
     def test_placeholder_head_validation(self):
         from gori_deploy import cli as _cli

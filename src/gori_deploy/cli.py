@@ -1,8 +1,9 @@
 """Entrypoint CLI for the fixed Gori died migration engine.
 
-Dry-run is the DEFAULT and needs no env, no network, no session: it
-prints the exact plan (topic, pending count, first items, shard,
-session env NAME) from a plan snapshot and exits 0. A real run needs
+Dry-run is the DEFAULT and needs no env, no network, no session: with
+--plan-json it prints that plan file; without one it prints an empty
+plan marked live-read-required (pending is unknown offline -- there is
+no baked-in snapshot; a real count needs a live Turso read) and exits 0. A real run needs
 BOTH --execute and GORI_EXECUTE_CONFIRM=1 in the environment (the
 workflow sets the latter only when dry_run=false was chosen), plus
 every required secret NAME present and EXPECTED_DB_EPOCH set (the
@@ -24,10 +25,15 @@ that head -- only the strict prefix before it is processed, never
 past it. Batches never split a grouped_id album. Guard/completeness
 excess is judged against full-topic expected counts, so a slice
 smaller than the topic does not false-alarm on settled repeats, and
-pending beyond the slice is not-done, not an alarm. Discovery is
-plan-only here: --discover-plan <snapshot.json> prints the pure diff
-plan and writes nothing; apply is gated library-only (discovery.py),
-never wired into --execute (678-only v1 scope).
+pending beyond the slice is not-done, not an alarm. Discovery:
+--discover-plan <snapshot.json> prints the pure diff plan and writes
+nothing; --discover-live scans the source incrementally (snapshot.py)
+and prints the redacted report with writes=0, and only
+--discover-live --discover-apply writes, gated by
+GORI_DISCOVERY_APPLY_CONFIRM=1 + EXPECTED_DB_EPOCH (asserted before
+the scan) + the dispatch lock around apply. Discovery is never wired
+into --execute; the daily workflow runs discovery, then a separate
+copy-wave step in the same job (same shard-0 session, sequential).
 """
 from __future__ import annotations
 
@@ -45,23 +51,9 @@ REQUIRED_ENV = ("TELEGRAM_SESSION", "TELEGRAM_API_ID", "TELEGRAM_API_HASH",
                 "OLD_CHAT_ID", "NEW_CHAT_ID", "TURSO_URL", "TURSO_DB_TOKEN")
 OPTIONAL_ENV = ("BOT_TOKEN",)  # bot-copy fallback; absent = disabled
 
-# Pending snapshot from the 2026-12-23 pre-enable full check (Turso
-# live SELECT). Dry-run only; --execute always re-reads Turso live.
-SNAPSHOT_DATE = "2026-12-23"
-SNAPSHOT_PLAN = [
-    {"topic_root": 61731, "dest_topic_id": 4137,
-     "title": "SSC Pratham 2026 (VOD Batch)", "pending": 673,
-     "first_old_msg_id": 64503, "last_old_msg_id": 65177,
-     "cursor": 64502, "note": "Index 2545 tail append"},
-    {"topic_root": 60985, "dest_topic_id": 4133,
-     "title": "Up police sub inspector", "pending": 1,
-     "first_old_msg_id": 61252, "last_old_msg_id": 61252,
-     "cursor": 61373, "note": "middle hole PDF"},
-    {"topic_root": 93448, "dest_topic_id": 51273,
-     "title": "Doubt only section", "pending": 4,
-     "first_old_msg_id": 98873, "last_old_msg_id": 113502,
-     "cursor": None, "note": "4 pending"},
-]
+# No baked-in pending snapshot: counts go stale the moment a wave
+# runs. Dry-run without --plan-json is an empty, live-read-required
+# plan (see load_plan); --execute always re-reads Turso live.
 
 
 # --- Log redaction (B6, public repo) ---------------------------------
@@ -184,6 +176,15 @@ def build_parser():
                    help="print discovery plan from a snapshot JSON "
                         "(source_topics/source_messages/ledger_topics/"
                         "ledger_uploads); writes NOTHING, no env/network")
+    p.add_argument("--discover-live", action="store_true",
+                   help="live daily discovery: scan source topics "
+                        "incrementally, print the redacted plan "
+                        "report, writes=0 unless --discover-apply")
+    p.add_argument("--discover-apply", action="store_true",
+                   help="apply the live discovery plan (requires "
+                        "--discover-live, GORI_DISCOVERY_APPLY_CONFIRM=1 "
+                        "and EXPECTED_DB_EPOCH; epoch asserted before "
+                        "the scan, dispatch lock held around apply)")
     return p
 
 
@@ -225,6 +226,21 @@ def validate_args(args):
             return "--slot-phase cannot combine with --placeholder-head"
     if getattr(args, "discover_plan", "") and args.execute:
         return "--discover-plan is plan-only and cannot combine with --execute"
+    if getattr(args, "discover_live", False):
+        if args.execute:
+            return ("--discover-live cannot combine with --execute "
+                    "(discovery and the copy wave are separate steps)")
+        if getattr(args, "slot_phase", ""):
+            return "--discover-live cannot combine with --slot-phase"
+        if getattr(args, "discover_plan", ""):
+            return "--discover-live cannot combine with --discover-plan"
+        if getattr(args, "placeholder_head", None):
+            return "--discover-live cannot combine with --placeholder-head"
+    if getattr(args, "discover_apply", False) \
+            and not getattr(args, "discover_live", False):
+        return "--discover-apply requires --discover-live"
+    if getattr(args, "discover_apply", False) and args.dry_run:
+        return "--discover-apply cannot combine with --dry-run"
     return ""
 
 
@@ -234,7 +250,11 @@ def load_plan(args):
             plan = json.load(fh)
         source = f"plan file {args.plan_json}"
     else:
-        plan, source = SNAPSHOT_PLAN, f"snapshot {SNAPSHOT_DATE} (dry-run only)"
+        # Empty plan, honestly labelled: pending is a live Turso fact,
+        # never a constant in this file.
+        plan, source = [], ("live-read-required (no --plan-json; "
+                            "dry-run reads no Turso/Telegram, "
+                            "pending unknown)")
     if args.topic:
         plan = [t for t in plan if t["topic_root"] == args.topic]
     return plan, source
@@ -265,6 +285,10 @@ def dry_run(args):
               f"topic={args.topic} pilot={args.pilot}. "
               "No sends, no writes, no session used.")
         return 0
+    if not plan and not args.plan_json:
+        print("DRY-RUN live-read-required: empty plan, pending unknown "
+              "offline; pass --plan-json <file> for an offline plan or "
+              "run a live read. Nothing was read, sent or written.")
     print(f"DRY-RUN: shard={args.shard} session_env={args.session_env} "
           f"topics={len(plan)} pending={total} would_process={shown} "
           f"(pilot={args.pilot or 'all'}, batch={args.batch_size}). "
@@ -410,6 +434,244 @@ def discover_plan(args):
           f"excluded={plan['counts']['excluded']}. "
           "Plan only: no writes, no sends, no session used.")
     return 0
+
+
+DISCOVERY_LOCK_HOLDER = "discovery"
+DISCOVERY_LOCK_TTL_SECONDS = 2700
+
+
+def _write_github_output(env, **values):
+    path = env.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            for key, value in values.items():
+                fh.write(f"{key}={value}\n")
+    except OSError as exc:
+        log("github_output_failed", error=f"{type(exc).__name__}: {exc}")
+
+
+def discover_live(args, env=None, ledger=None, transport=None):
+    """--discover-live [--discover-apply]: the daily producer.
+
+    Dry (default): live scan + plan + redacted report, writes=0.
+    Apply: epoch asserted BEFORE the scan, then the dispatch lock
+    (holder "discovery", ttl 2700) is held around apply_plan only
+    and released fenced; inserts are idempotent, so a second run
+    inserts 0. An incomplete/truncated/flooded scan applies NOTHING.
+    pending_after (unsettled in mapped closed topics; projected in
+    dry, re-read after apply) goes to GITHUB_OUTPUT when present.
+    Exit: 0 ok, 2 scan incomplete/flood/connect (park, retry next
+    cycle), 3 epoch mismatch or dispatch lock held/lost, 4 config.
+    """
+    env = os.environ if env is None else env
+    apply_mode = bool(getattr(args, "discover_apply", False))
+    expected_epoch = str(env.get("EXPECTED_DB_EPOCH") or "").strip()
+    if apply_mode:
+        if env.get("GORI_DISCOVERY_APPLY_CONFIRM") != "1":
+            log("config_error",
+                error="--discover-apply requires "
+                      "GORI_DISCOVERY_APPLY_CONFIRM=1")
+            return 4
+        if not expected_epoch:
+            log("config_error",
+                error="--discover-apply requires EXPECTED_DB_EPOCH "
+                      "(fail closed)")
+            return 4
+    missing = [n for n in REQUIRED_ENV if not env.get(n)]
+    if missing:
+        log("config_error", error="missing required env names",
+            missing=missing)
+        return 4
+    try:
+        lock_wait = float(env.get("GORI_DISCOVERY_LOCK_WAIT_SECONDS")
+                          or 120)
+    except ValueError:
+        log("config_error",
+            error="GORI_DISCOVERY_LOCK_WAIT_SECONDS must be a number "
+                  "0..600")
+        return 4
+    if not 0 <= lock_wait <= 600:
+        log("config_error",
+            error="GORI_DISCOVERY_LOCK_WAIT_SECONDS must be 0..600")
+        return 4
+    if ledger is None:
+        from .turso_ledger import TursoLedger
+        ledger = TursoLedger.from_env(env)
+    # Epoch door before any scan/write: apply always, dry whenever an
+    # epoch is configured (a split-brain DB must not even report).
+    if expected_epoch:
+        from gori_fixed.models import FencingError
+        try:
+            ledger.assert_epoch(expected_epoch)
+        except FencingError as exc:
+            log("loop_alarm", kind="epoch_mismatch", error=str(exc))
+            return 3
+    if transport is None:
+        from .telethon_adapter import TelethonTransport
+        # No allowlist and no bot: discovery reads the source only,
+        # including unmapped topics it exists to find. Sends are
+        # impossible here -- nothing in this path calls them.
+        transport = TelethonTransport.from_env(
+            session_env=args.session_env, environ=env,
+            bot_token_env=None, allowed_topics=None)
+    connect = getattr(transport, "connect", None)
+    if callable(connect):
+        try:
+            connect()
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            log("transport_connect_failed",
+                error=f"{type(exc).__name__}: {exc}")
+            _close_transport(transport)
+            return 2
+    try:
+        from gori_fixed.models import FencingError, FloodWaitError
+        from .discovery import (DiscoveryRefused, apply_plan,
+                                plan_discovery, plan_report)
+        from .snapshot import (ScanIncomplete, build_snapshot,
+                               pending_mapped_count,
+                               projected_pending_after)
+        try:
+            snap = build_snapshot(ledger, transport)
+        except FloodWaitError as exc:
+            log("discover_scan_parked", kind="flood",
+                flood_seconds=exc.seconds, writes=0)
+            print(f"DISCOVER-LIVE PARKED: flood wait {exc.seconds}s; "
+                  "scan incomplete, nothing applied.")
+            return 2
+        except ScanIncomplete as exc:
+            log("discover_scan_parked", kind="scan_incomplete",
+                topic_root=exc.topic_root, error=exc.reason, writes=0)
+            print("DISCOVER-LIVE PARKED: scan incomplete, nothing "
+                  f"applied. {exc.reason}")
+            return 2
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            log("discover_scan_parked", kind="connection",
+                error=f"{type(exc).__name__}: {exc}", writes=0)
+            print("DISCOVER-LIVE PARKED: connection failure during "
+                  "scan, nothing applied.")
+            return 2
+        except Exception as exc:  # noqa: BLE001 - park, never partial
+            # Any other scan failure (ledger read, adapter, RPC):
+            # completeness is unproven, so nothing applies and the
+            # cycle retries tomorrow instead of crashing the job.
+            log("discover_scan_parked", kind="scan_error",
+                error=f"{type(exc).__name__}: {exc}", writes=0)
+            print("DISCOVER-LIVE PARKED: scan failed, nothing "
+                  "applied.")
+            return 2
+        plan = plan_discovery(snap["source_topics"],
+                              snap["source_messages"],
+                              snap["ledger_topics"],
+                              snap["ledger_uploads"])
+        report = plan_report(plan)
+        pending_before = snap["meta"]["pending_mapped_before"]
+        log("discover_live", mode="apply" if apply_mode else "dry",
+            counts=report["counts"],
+            new_media_bytes=report["new_media_bytes"],
+            oversize_count=report["oversize_count"],
+            kinds=report["kinds"],
+            scanned_topics=len(snap["meta"]["scanned_topics"]),
+            scanned_messages=snap["meta"]["scanned_message_count"],
+            source_topics=snap["meta"]["source_topic_count"],
+            ledger_topics=snap["meta"]["ledger_topic_count"],
+            pending_mapped_before=pending_before,
+            writes=0, sends=0)
+        for entry in report["per_topic"]:
+            log("discover_topic", **entry)
+        log("discover_held_excluded",
+            new_topics_held=report["new_topics_held"],
+            empty_park=report["empty_park"],
+            renamed=report["renamed"],
+            excluded=report["excluded"],
+            conflicts=report["conflicts"])
+        if not apply_mode:
+            pending_after = projected_pending_after(
+                plan, snap["ledger_topics"], pending_before)
+            _write_github_output(env, pending_after=pending_after)
+            print(f"DISCOVER-LIVE DRY: new_topics_held="
+                  f"{report['counts']['new_topics']} new_media="
+                  f"{report['counts']['new_media']} bytes="
+                  f"{report['new_media_bytes']} excluded="
+                  f"{report['counts']['excluded']} conflicts="
+                  f"{report['counts']['conflicts']} "
+                  f"pending_after={pending_after}. "
+                  "Plan only: writes=0, sends=0.")
+            return 0
+        # Apply under the single dispatch lock. The cron/panel door
+        # holds it only for the dispatch moment and releases right
+        # after, so a bounded wait absorbs that lag instead of
+        # failing the daily cycle; a genuinely held lock still
+        # refuses (exit 3) with nothing written.
+        token, waited = None, 0.0
+        while True:
+            token = ledger.acquire_dispatch(
+                DISCOVERY_LOCK_HOLDER, DISCOVERY_LOCK_TTL_SECONDS)
+            if token is not None or waited >= lock_wait:
+                break
+            step = min(5.0, lock_wait - waited)
+            time.sleep(step)
+            waited += step
+        if token is None:
+            log("loop_alarm", kind="dispatch_lock_held",
+                holder=DISCOVERY_LOCK_HOLDER, waited_seconds=waited,
+                writes=0)
+            print("DISCOVER-LIVE REFUSED: dispatch lock held; "
+                  "nothing applied.")
+            return 3
+        released = False
+        try:
+            # Re-assert epoch inside the lock: the DB generation
+            # must not have changed between scan and apply.
+            try:
+                ledger.assert_epoch(expected_epoch)
+            except FencingError as exc:
+                log("loop_alarm", kind="epoch_mismatch",
+                    error=str(exc), writes=0)
+                return 3
+            if not ledger.assert_dispatch(DISCOVERY_LOCK_HOLDER, token):
+                log("loop_alarm", kind="dispatch_lock_lost", writes=0)
+                return 3
+            try:
+                applied = apply_plan(ledger, plan, env=env)
+            except DiscoveryRefused as exc:
+                log("config_error", error=str(exc))
+                return 4
+            except Exception as exc:  # noqa: BLE001 - idempotent retry
+                # Partial apply is safe: every insert is INSERT OR
+                # IGNORE and the next cycle re-plans from the new
+                # watermark. Park instead of crashing.
+                log("discover_apply_failed",
+                    error=f"{type(exc).__name__}: {exc}")
+                print("DISCOVER-LIVE PARKED: apply failed partway; "
+                      "inserts are idempotent, retry next cycle.")
+                return 2
+        finally:
+            released = ledger.release_dispatch(
+                DISCOVERY_LOCK_HOLDER, token)
+            if not released:
+                log("loop_alarm", kind="dispatch_lock_release_failed",
+                    holder=DISCOVERY_LOCK_HOLDER)
+        try:
+            pending_after = pending_mapped_count(ledger)
+        except Exception as exc:  # noqa: BLE001 - projection fallback
+            log("pending_recount_failed",
+                error=f"{type(exc).__name__}: {exc}")
+            pending_after = projected_pending_after(
+                plan, snap["ledger_topics"], pending_before)
+        _write_github_output(env, pending_after=pending_after)
+        log("discover_applied", applied=applied,
+            pending_after=pending_after, lock_released=released)
+        print(f"DISCOVER-LIVE APPLIED: new_topics="
+              f"{applied['new_topics']} new_media_inserted="
+              f"{applied['new_media_inserted']} empty_parked="
+              f"{applied['empty_parked']} renamed={applied['renamed']} "
+              f"topic_updates={applied['topic_updates']} "
+              f"pending_after={pending_after}.")
+        return 0 if released else 3
+    finally:
+        _close_transport(transport)
 
 
 class Heartbeat(threading.Thread):
@@ -880,6 +1142,8 @@ def main(argv=None):
         return 4
     if getattr(args, "discover_plan", ""):
         return discover_plan(args)
+    if getattr(args, "discover_live", False):
+        return discover_live(args)
     if not args.execute:
         return dry_run(args)
     return execute(args)

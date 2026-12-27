@@ -1,21 +1,37 @@
-// Gori died cron dispatch Worker -- READY TO DEPLOY LATER, NOT DEPLOYED.
+// Gori died cron dispatch Worker -- DEPLOYED as gori-died-2-cron.
+// Schedules are set by the coordinator in Cloudflare, not by this
+// source file; deploying this source changes no schedule.
 //
-// FREEZE RULE: Cloudflare cron schedules for this Worker stay []
-// (paused) until the user unfreezes. Deploying this source with
-// schedules=[] runs nothing on a timer. Even if a schedule is added
-// by mistake, scheduled() refuses unless CRON_ENABLED === "true",
-// and dispatches dry-run unless CRON_DRY_RUN === "false" explicitly.
+// Daily discovery design: schedules 02:30 + 14:30 UTC
+// ("30 2,14 * * *") -> scheduled() -> runCronTick() ->
+// dispatchDiscovery() -> repository_dispatch event_type "discovery",
+// client_payload {dry_run} -> discovery.yml (scan/apply, then its
+// shard-0 wave). The tick no longer dispatches migrate shards;
+// panel dispatchWave (migrate) is unchanged.
+//
+// Gates, all fail-closed: schedules [] = no timer at all;
+// scheduled() refuses unless CRON_ENABLED === "true"; dry-run
+// unless CRON_DRY_RUN === "false" explicitly;
+// MIN_DISPATCH_INTERVAL_SEC (21600 = 6h at deploy) is enforced
+// inside the dispatch_lock CAS, so the two daily ticks cannot
+// double-fire inside the window. Note the lock is shared: any
+// door's dispatch writes last_dispatch, so a panel/trigger wave
+// <6h before a tick suppresses that tick (interval_not_elapsed);
+// the next tick fires once the interval has elapsed.
 //
 // Routes:
-//   scheduled()      cron tick -> one dispatch_lock wave, all shards
-//   GET  /health     unauthenticated, {ok:true} only
-//   POST /trigger-now admin secret header -> same wave path as cron
-//                    (force = bypass cron interval only, never the
-//                    lock, epoch, or active-run checks)
-//   everything else  -> 404
+//   scheduled()       cron tick -> one discovery dispatch
+//                     (holder "cron-discovery", shards recorded [0])
+//   GET  /health      unauthenticated, {ok:true} only
+//   POST /trigger-now admin secret header; body mode "discovery" |
+//                     "migrate" (default "migrate"); bypasses the
+//                     cron interval only, never lock/epoch/active
+//   everything else   -> 404
 //
-// See README.md in this folder for binding/secret NAMES, deploy order
-// while frozen, and rollback.
+// Live cron bindings include GITHUB_PAT + GITHUB_REPO (not
+// GH_TOKEN_GORI/GH_REPO); the shared core accepts either name pair.
+// See README.md in this folder for binding/secret NAMES and
+// rollback (README deploy-state text predates deployment).
 // ---------------------------------------------------------------------
 // Shared dispatch core. This block is duplicated verbatim in panel.js
 // and cron.js on purpose: each Worker deploys as ONE self-contained
@@ -23,8 +39,10 @@
 // Keep the two copies identical; tests assert the key invariants.
 //
 // Doors unified here (docs/PANEL_CRON_SITE_PATCHES.md sections 5, 10):
-// panel Wave, cron tick and /trigger-now ALL go through dispatchWave(),
-// which takes the single Turso dispatch_lock CAS before dispatching.
+// panel Wave and /trigger-now mode=migrate go through dispatchWave();
+// the cron tick and /trigger-now mode=discovery go through
+// dispatchDiscovery(). Both take the single Turso dispatch_lock CAS
+// before dispatching, so no two doors can dispatch at once.
 // There is no second database and no fallback store: if TURSO_URL is
 // missing or the DB epoch does not match, dispatch refuses (fail
 // closed) instead of writing somewhere else.
@@ -32,6 +50,9 @@
 
 const GH_REPO_DEFAULT = "satwiksamanta77/gori-died-2-migration";
 const GH_WORKFLOW_FILE = "migrate.yml";
+const GH_DISCOVERY_WORKFLOW_FILE = "discovery.yml";
+const GH_WORKFLOW_FILES = new Set(
+  [GH_WORKFLOW_FILE, GH_DISCOVERY_WORKFLOW_FILE]);
 const ACTIVE_RUN_STATUSES = new Set([
   "queued", "waiting", "pending", "requested", "in_progress",
 ]);
@@ -263,33 +284,52 @@ async function readDispatchState(env) {
 
 // --- GitHub ------------------------------------------------------------
 
+// Live binding names differ per Worker: panel has GH_TOKEN_GORI,
+// cron has GITHUB_PAT (secret) + GITHUB_REPO (plain). Accept either
+// name pair in both files so the shared core stays identical;
+// neither token set = refuse (fail closed). GH_TOKEN_GORI wins if
+// both are set.
+function githubRepo(env) {
+  return env.GH_REPO || env.GITHUB_REPO || GH_REPO_DEFAULT;
+}
+
 function githubHeaders(env) {
-  if (!env.GH_TOKEN_GORI) {
+  const token = env.GH_TOKEN_GORI || env.GITHUB_PAT;
+  if (!token) {
     throw new DispatchError("github_not_configured", 503,
-      "GH_TOKEN_GORI missing; refusing to dispatch");
+      "GH_TOKEN_GORI/GITHUB_PAT missing; refusing to dispatch");
   }
   return {
-    "authorization": "Bearer " + env.GH_TOKEN_GORI,
+    "authorization": "Bearer " + token,
     "accept": "application/vnd.github+json",
     "x-github-api-version": "2022-11-28",
     "user-agent": "gori-died-dispatch-worker",
   };
 }
 
-// Count active migrate.yml runs, paginating fully. The old per_page=30
-// first-page check missed waiting/pending runs and let a stale queued
-// run wake up as an extra wave.
-async function countActiveRuns(env) {
-  const repo = env.GH_REPO || GH_REPO_DEFAULT;
+// Count active runs of one workflow file (migrate.yml by default,
+// discovery.yml for the discovery door), paginating fully. The old
+// per_page=30 first-page check missed waiting/pending runs and let a
+// stale queued run wake up as an extra wave. Unknown workflow file
+// = refuse, so a caller typo cannot check the wrong workflow and
+// dispatch anyway.
+async function countActiveRuns(env,
+    workflowFile = GH_WORKFLOW_FILE) {
+  if (!GH_WORKFLOW_FILES.has(workflowFile)) {
+    throw new DispatchError("github_not_configured", 503,
+      "unknown workflow file; refusing to dispatch");
+  }
+  const repo = githubRepo(env);
+  const headers = githubHeaders(env);
   let active = 0;
   for (let page = 1; page <= 10; page++) {
     const url = "https://api.github.com/repos/" + repo
-      + "/actions/workflows/" + GH_WORKFLOW_FILE
+      + "/actions/workflows/" + workflowFile
       + "/runs?per_page=100&page=" + page;
     let res;
     try {
       res = await fetch(url, {
-        headers: githubHeaders(env),
+        headers,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
     } catch {
@@ -314,14 +354,15 @@ async function countActiveRuns(env) {
 }
 
 async function dispatchShard(env, shard, opts) {
-  const repo = env.GH_REPO || GH_REPO_DEFAULT;
+  const repo = githubRepo(env);
+  const headers = { ...githubHeaders(env),
+    "content-type": "application/json" };
   let res;
   try {
     res = await fetch(
       "https://api.github.com/repos/" + repo + "/dispatches", {
         method: "POST",
-        headers: { ...githubHeaders(env),
-          "content-type": "application/json" },
+        headers,
         body: JSON.stringify({
           event_type: "migrate",
           client_payload: {
@@ -388,6 +429,92 @@ async function dispatchWave(env, opts) {
       dispatched: results.some((r) => r.ok),
       dry_run: opts.dryRun,
       results,
+    };
+  } finally {
+    // Best-effort fenced release; expiry (600s) is the backstop.
+    await releaseDispatchLock(env, lock).catch(() => {});
+  }
+}
+
+// --- the discovery door (daily cron tick) ------------------------------
+// One repository_dispatch "discovery" with payload {dry_run} only;
+// discovery.yml owns scan/apply and its own shard-0 wave. Same
+// epoch + dispatch_lock CAS + active-run discipline as dispatchWave,
+// but the active check is against discovery.yml: an active migrate
+// run does not block discovery and vice versa (the lock still
+// serializes the dispatch moments themselves). Recorded as shards
+// [0] so the lock row / status shape is unchanged.
+async function dispatchDiscoveryEvent(env, dryRun) {
+  const repo = githubRepo(env);
+  const headers = { ...githubHeaders(env),
+    "content-type": "application/json" };
+  let res;
+  try {
+    res = await fetch(
+      "https://api.github.com/repos/" + repo + "/dispatches", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          event_type: "discovery",
+          client_payload: { dry_run: dryRun },
+        }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+  } catch {
+    return { shard: 0, mode: "discovery", ok: false, status: 0,
+      error: "fetch_failed" };
+  }
+  // 204 = accepted by GitHub, NOT proof a run started (see
+  // dispatchShard). Run-appearance polling is a deploy-time gap.
+  return { shard: 0, mode: "discovery",
+    ok: res.status === 204, status: res.status };
+}
+
+// opts: { holder?, dryRun, minIntervalSec? } -- holder defaults to
+// "cron-discovery"; dryRun is dry-run unless exactly false;
+// minIntervalSec defaults to 0 (manual door bypasses interval only),
+// the cron tick passes its configured interval, enforced in the CAS.
+// Throws DispatchError on config/epoch/upstream failures (fail
+// closed, nothing dispatched).
+export async function dispatchDiscovery(env, opts) {
+  await assertEpoch(env);
+  const holder = opts.holder || "cron-discovery";
+  const dryRun = opts.dryRun !== false;
+  const minIntervalSec = opts.minIntervalSec || 0;
+  const lock = await acquireDispatchLock(
+    env, holder, [0], minIntervalSec);
+  if (!lock) {
+    // Classify for the caller only (never a gate), as dispatchWave.
+    let reason = "lock_held";
+    if (minIntervalSec > 0) {
+      const state = await readDispatchState(env).catch(() => null);
+      if (state && state.lastDispatch
+          && Math.floor(Date.now() / 1000) - state.lastDispatch
+            < minIntervalSec) {
+        reason = "interval_not_elapsed";
+      }
+    }
+    return { dispatched: false, mode: "discovery", reason,
+      results: [] };
+  }
+  try {
+    const active = await countActiveRuns(
+      env, GH_DISCOVERY_WORKFLOW_FILE);
+    if (active > 0) {
+      const results = [{ shard: 0, mode: "discovery", ok: false,
+        status: 0, error: "active_run_exists" }];
+      await recordDispatchResults(env, lock, results);
+      return { dispatched: false, mode: "discovery",
+        reason: "active_run_exists", active, results };
+    }
+    const result = await dispatchDiscoveryEvent(env, dryRun);
+    await recordDispatchResults(env, lock, [result]);
+    return {
+      dispatched: result.ok,
+      mode: "discovery",
+      dry_run: dryRun,
+      shards: [0],
+      results: [result],
     };
   } finally {
     // Best-effort fenced release; expiry (600s) is the backstop.
@@ -482,7 +609,7 @@ function parseDispatchBody(body) {
 
 // --- cron tick + trigger door ------------------------------------------
 
-async function runCronTick(env) {
+export async function runCronTick(env) {
   if (env.CRON_ENABLED !== "true") {
     return { dispatched: false, reason: "cron_disabled" };
   }
@@ -497,15 +624,46 @@ async function runCronTick(env) {
   // the last_dispatch written by the previous wave's CAS, so two
   // ticks can never both pass and dispatch back to back. A refused
   // tick writes nothing, so it cannot push the next wave out.
-  // dispatchWave also asserts the epoch before taking the lock.
-  return dispatchWave(env, {
-    holder: "cron",
-    shards: [0, 1, 2, 3, 4],
+  // dispatchDiscovery also asserts the epoch before taking the
+  // lock, and checks active discovery.yml runs (not migrate.yml).
+  return dispatchDiscovery(env, {
+    holder: "cron-discovery",
     dryRun: env.CRON_DRY_RUN !== "false",
-    pilot: 0,
-    topic: null,
     minIntervalSec: minInterval,
   });
+}
+
+// /trigger-now body: optional mode "discovery" | "migrate"
+// (default "migrate", the pre-discovery behaviour). Discovery mode
+// accepts dry_run only -- shard/shards/pilot/topic have no meaning
+// there and are refused rather than silently ignored, so an
+// operator cannot believe a pilot/topic bound applied. Migrate
+// mode keeps the shared parseDispatchBody allowlist unchanged.
+export function parseTriggerBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new DispatchError("bad_request", 400, "JSON object required");
+  }
+  const mode = body.mode === undefined ? "migrate" : body.mode;
+  if (mode !== "discovery" && mode !== "migrate") {
+    throw new DispatchError("bad_request", 400,
+      'mode must be "discovery" or "migrate"');
+  }
+  const { mode: _mode, ...rest } = body;
+  if (mode === "discovery") {
+    for (const key of Object.keys(rest)) {
+      if (key !== "dry_run") {
+        throw new DispatchError("bad_request", 400,
+          "field not allowed for discovery mode: " + key);
+      }
+    }
+    if (rest.dry_run !== undefined
+        && typeof rest.dry_run !== "boolean") {
+      throw new DispatchError("bad_request", 400,
+        "dry_run must be boolean");
+    }
+    return { mode, dryRun: rest.dry_run !== false };
+  }
+  return { mode, ...parseDispatchBody(rest) };
 }
 
 async function handleCronFetch(request, env) {
@@ -517,11 +675,23 @@ async function handleCronFetch(request, env) {
     rateLimitStub(request);
     requireAdmin(request, env);
     const body = await request.json().catch(() => ({}));
-    const opts = parseDispatchBody(body ?? {});
+    const parsed = parseTriggerBody(body ?? {});
     // Manual door: same lock, active-run check and epoch assert as
     // cron; bypasses the cron interval only (minIntervalSec 0).
-    const result = await dispatchWave(env,
-      { holder: "trigger-now", ...opts });
+    // Holder names the door+mode in /status; the scheduled tick
+    // itself is "cron-discovery".
+    const result = parsed.mode === "discovery"
+      ? await dispatchDiscovery(env, {
+          holder: "trigger-now-discovery",
+          dryRun: parsed.dryRun,
+        })
+      : await dispatchWave(env, {
+          holder: "trigger-now",
+          shards: parsed.shards,
+          dryRun: parsed.dryRun,
+          pilot: parsed.pilot,
+          topic: parsed.topic,
+        });
     return jsonResponse({ ok: true, ...result },
       result.dispatched || result.reason ? 200 : 502);
   }

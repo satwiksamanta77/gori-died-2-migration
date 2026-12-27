@@ -1,7 +1,7 @@
 """Ledger: intent-first, unique identity, fencing, atomic cursor+rows.
 
 SQLite here is the reference implementation and the local checkpoint store.
-The same statements map onto Turso/libSQL (see turso_adapter.py) provided the
+The same statements map onto Turso/libSQL (see gori_deploy/turso_ledger.py) provided the
 adapter runs them in ONE real transaction -- the old pipeline `batch()` did
 not, which is a root cause this design removes.
 

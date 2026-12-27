@@ -16,18 +16,38 @@ class CliTest(unittest.TestCase):
         return code, buf.getvalue()
 
     def test_dry_run_default_no_env(self):
+        # No baked-in snapshot: empty plan, live-read-required.
         code, out = self.run_cli(["--shard", "0", "--pilot", "10"])
         self.assertEqual(code, 0)
         self.assertIn("DRY-RUN", out)
-        self.assertIn("pending=678", out)
-        self.assertIn("would_process=10", out)
-        self.assertIn("64503", out)
+        self.assertIn("live-read-required", out)
+        self.assertIn("pending=0", out)
+        self.assertIn("would_process=0", out)
         self.assertIn("No sends, no writes", out)
 
     def test_dry_run_topic_filter(self):
         code, out = self.run_cli(["--topic", "60985"])
         self.assertEqual(code, 0)
-        self.assertIn("pending=1", out)
+        self.assertIn("pending=0", out)
+        self.assertIn("live-read-required", out)
+
+    def test_dry_run_plan_json(self):
+        import json, tempfile
+        plan = [{"topic_root": 61731, "dest_topic_id": 4137,
+                 "title": "T", "pending": 3, "first_old_msg_id": 10,
+                 "last_old_msg_id": 12, "cursor": 9, "note": ""}]
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False) as fh:
+            json.dump(plan, fh)
+            path = fh.name
+        try:
+            code, out = self.run_cli(["--plan-json", path,
+                                      "--pilot", "2"])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 0)
+        self.assertIn("pending=3", out)
+        self.assertIn("would_process=2", out)
 
     def test_budget_must_be_below_lease(self):
         code, out = self.run_cli(

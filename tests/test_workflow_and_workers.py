@@ -157,9 +157,13 @@ class TestWorkflow(unittest.TestCase):
         self.assertNotIn("upload-artifact", self.yaml)  # B6: no log artifact
         self.assertNotIn("retention-days", self.yaml)
 
-    def test_freeze_header_present(self):
-        self.assertIn("disabled_manually", self.yaml)
-        self.assertIn("USER enables it manually", self.yaml)
+    def test_daily_header_present(self):
+        self.assertIn("discovery.yml", self.yaml)
+        self.assertIn("manual/panel wave door", self.yaml)
+        # speed env on every shard job (shards 1-4 previously lacked
+        # GORI_DC_PORT=443 and would default to port 80 on runners)
+        self.assertEqual(self.yaml.count('GORI_DC_PORT: "443"'), 5)
+        self.assertEqual(self.yaml.count('GORI_PARALLEL_CONNECTIONS: "4"'), 5)
 
     def test_epoch_var_each_job_payload_cannot_override(self):
         # B3: epoch comes ONLY from the repository variable, in every
@@ -256,6 +260,48 @@ class TestWorkers(unittest.TestCase):
         self.assertIn('CRON_DRY_RUN !== "false"', self.cron)
         self.assertIn('"/trigger-now"', self.cron)
         self.assertIn("{ ok: true }", self.cron)
+
+    def test_cron_tick_dispatches_discovery_not_migrate_shards(self):
+        # Daily design: tick -> dispatchDiscovery (holder
+        # cron-discovery, shards [0], discovery.yml active check),
+        # never the 5-shard migrate wave. Panel wave unchanged.
+        self.assertIn('"cron-discovery"', self.cron)
+        self.assertIn('event_type: "discovery"', self.cron)
+        self.assertIn('"discovery.yml"', self.cron)
+        self.assertIn("dispatchDiscovery(env, {", self.cron)
+        tick = self.cron.split("export async function runCronTick")[1]
+        tick = tick.split("export function parseTriggerBody")[0]
+        self.assertNotIn("dispatchWave", tick)
+        self.assertNotIn("[0, 1, 2, 3, 4]", tick)
+        # Header no longer claims undeployed; schedules are the
+        # coordinator's to set (02:30 + 14:30 UTC).
+        self.assertIn("DEPLOYED as gori-died-2-cron", self.cron)
+        self.assertIn('"30 2,14 * * *"', self.cron)
+        self.assertNotIn("READY TO DEPLOY LATER, NOT DEPLOYED",
+                         self.cron)
+        # Panel migrate door untouched by the discovery lane.
+        self.assertIn('event_type: "migrate"', self.panel)
+        self.assertIn('holder: "panel"', self.panel)
+
+    def test_github_binding_name_fallbacks(self):
+        # Live cron has GITHUB_PAT + GITHUB_REPO, panel has
+        # GH_TOKEN_GORI; shared core accepts either pair in both
+        # files and fails closed when neither token is set.
+        for name, src in self.both.items():
+            with self.subTest(file=name):
+                self.assertIn(
+                    "env.GH_TOKEN_GORI || env.GITHUB_PAT", src)
+                self.assertIn(
+                    "env.GH_REPO || env.GITHUB_REPO", src)
+                self.assertIn("github_not_configured", src)
+
+    def test_shared_core_block_identical(self):
+        def core(src, tail):
+            start = src.index("// Shared dispatch core.")
+            return src[start:src.index(tail)]
+        self.assertEqual(
+            core(self.panel, "// --- panel routes"),
+            core(self.cron, "// --- cron tick"))
 
     def test_dry_run_default_in_workers(self):
         for name, src in self.both.items():
@@ -419,12 +465,256 @@ class TestWorkerSqlAgainstMigratedSchema(unittest.TestCase):
                     ("cron", "0,1,2,3,4")).fetchone(), (3,))
 
 
+
+class TestCronDiscoveryBehavior(unittest.TestCase):
+    """Behavioural: import cron.js in node with a mocked fetch
+    (Turso pipeline + GitHub) and drive runCronTick / /trigger-now.
+    No network, dummy binding values only."""
+
+    @classmethod
+    def setUpClass(cls):
+        node = shutil.which("node")
+        if not node:
+            raise unittest.SkipTest("node not available")
+        script = r"""
+import cronDefault, { runCronTick } from %s;
+let calls = [], cfg = {};
+const resp = (body, status = 200) => new Response(
+  JSON.stringify(body),
+  { status, headers: { "content-type": "application/json" } });
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url);
+  const body = init.body ? JSON.parse(init.body) : null;
+  const call = { url: u, method: init.method || "GET", body,
+    auth: (init.headers && init.headers.authorization) || null,
+    sql: null, args: null };
+  calls.push(call);
+  if (u.includes("/v2/pipeline")) {
+    const stmt = body.requests[0].stmt;
+    call.sql = stmt.sql;
+    call.args = stmt.args.map((a) => a.value ?? null);
+    let rows = [];
+    if (stmt.sql.includes("FROM meta")) {
+      rows = [[{ type: "text", value: cfg.epoch ?? "epoch1" }]];
+    } else if (stmt.sql.includes("RETURNING fencing_token")) {
+      rows = cfg.lockFree === false
+        ? [] : [[{ type: "integer", value: "7" }]];
+    } else if (stmt.sql.startsWith("SELECT holder")) {
+      rows = [[
+        { type: "text", value: "cron-discovery" },
+        { type: "integer", value: "7" },
+        { type: "integer", value: "0" },
+        { type: "integer",
+          value: String(Math.floor(Date.now() / 1000)) },
+        { type: "text", value: "0" },
+        { type: "text", value: "[]" }]];
+    }
+    return resp({ results: [{ type: "ok",
+      response: { result: { rows } } }] });
+  }
+  if (u.includes("/actions/workflows/")) {
+    return resp({ workflow_runs:
+      cfg.active ? [{ status: "in_progress" }] : [] });
+  }
+  if (u.endsWith("/dispatches")) {
+    return new Response(null, { status: 204 });
+  }
+  throw new Error("unexpected fetch " + u);
+};
+const base = {
+  TURSO_URL: "https://db.example", TURSO_DB_TOKEN: "t",
+  EXPECTED_DB_EPOCH: "epoch1",
+  GITHUB_PAT: "pat-dummy", GITHUB_REPO: "owner/repo-x",
+  CRON_ENABLED: "true", CRON_DRY_RUN: "false",
+  MIN_DISPATCH_INTERVAL_SEC: "21600",
+  ADMIN_PROXY_SECRET: "admin-dummy",
+};
+const out = {};
+async function tick(name, env, cfgIn = {}) {
+  calls = []; cfg = cfgIn;
+  try {
+    out[name] = { result: await runCronTick(env), calls };
+  } catch (err) {
+    out[name] = { error: err.code || "internal", calls };
+  }
+}
+await tick("tick", { ...base });
+const dry = { ...base }; delete dry.CRON_DRY_RUN;
+await tick("tickDry", dry);
+const off = { ...base }; delete off.CRON_ENABLED;
+await tick("tickDisabled", off);
+await tick("tickInterval", { ...base }, { lockFree: false });
+await tick("tickActive", { ...base }, { active: true });
+const noTok = { ...base }; delete noTok.GITHUB_PAT;
+await tick("tickNoToken", noTok);
+await tick("tickBothTokens", { ...base,
+  GH_TOKEN_GORI: "gori-dummy", GH_REPO: "owner/repo-y" });
+await tick("tickEpochMismatch", { ...base }, { epoch: "other" });
+async function trigger(name, body, headers = {}) {
+  calls = []; cfg = {};
+  const res = await cronDefault.fetch(new Request(
+    "https://worker.example/trigger-now", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    }), { ...base });
+  out[name] = { status: res.status,
+    json: await res.json(), calls };
+}
+const admin = { "x-admin-secret": "admin-dummy" };
+await trigger("trigDiscovery",
+  { mode: "discovery", dry_run: false }, admin);
+await trigger("trigBadMode", { mode: "bogus" }, admin);
+await trigger("trigDiscoveryShard",
+  { mode: "discovery", shard: 0 }, admin);
+await trigger("trigDiscoveryDryType",
+  { mode: "discovery", dry_run: "false" }, admin);
+await trigger("trigDefaultMigrate",
+  { shard: 2, dry_run: true }, admin);
+await trigger("trigUnauthorized", { mode: "discovery" });
+console.log(JSON.stringify(out));
+""" % json.dumps(CRON.as_uri())
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".mjs", delete=False) as fh:
+            fh.write(script)
+            tmp = fh.name
+        try:
+            proc = subprocess.run([node, tmp], capture_output=True,
+                                  text=True, timeout=30)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        if proc.returncode != 0:
+            raise AssertionError(f"node harness failed: {proc.stderr}")
+        cls.out = json.loads(proc.stdout)
+
+    @staticmethod
+    def dispatches(scenario):
+        return [c for c in scenario["calls"]
+                if c["url"].endswith("/dispatches")]
+
+    @staticmethod
+    def lock_call(scenario):
+        return next(c for c in scenario["calls"]
+                    if c["sql"] and "RETURNING" in c["sql"])
+
+    def test_tick_one_discovery_dispatch_not_five_shards(self):
+        s = self.out["tick"]
+        self.assertTrue(s["result"]["dispatched"])
+        self.assertEqual(s["result"]["mode"], "discovery")
+        self.assertEqual(s["result"]["shards"], [0])
+        self.assertFalse(s["result"]["dry_run"])
+        disp = self.dispatches(s)
+        self.assertEqual(len(disp), 1)  # not 5 migrate shards
+        self.assertEqual(disp[0]["body"], {
+            "event_type": "discovery",
+            "client_payload": {"dry_run": False}})
+        # Live cron binding names: GITHUB_REPO + GITHUB_PAT used.
+        self.assertIn("/repos/owner/repo-x/dispatches", disp[0]["url"])
+        self.assertEqual(disp[0]["auth"], "Bearer pat-dummy")
+        # Active check against discovery.yml, not migrate.yml.
+        gets = [c["url"] for c in s["calls"]
+                if "/actions/workflows/" in c["url"]]
+        self.assertEqual(len(gets), 1)
+        self.assertIn("/workflows/discovery.yml/runs", gets[0])
+        # Lock CAS: holder cron-discovery, shards recorded "0",
+        # interval 21600 inside the CAS WHERE clause.
+        lock = self.lock_call(s)
+        self.assertEqual(lock["args"], ["cron-discovery", "0"])
+        self.assertIn("last_dispatch <= unixepoch() - 21600",
+                      lock["sql"])
+
+    def test_tick_gates_refuse(self):
+        off = self.out["tickDisabled"]
+        self.assertEqual(off["result"],
+                         {"dispatched": False,
+                          "reason": "cron_disabled"})
+        self.assertEqual(off["calls"], [])  # no fetch at all
+        dry = self.out["tickDry"]  # CRON_DRY_RUN unset = dry-run
+        self.assertTrue(dry["result"]["dry_run"])
+        self.assertEqual(
+            self.dispatches(dry)[0]["body"]["client_payload"],
+            {"dry_run": True})
+
+    def test_tick_interval_cas_refuses_without_dispatch(self):
+        s = self.out["tickInterval"]
+        self.assertFalse(s["result"]["dispatched"])
+        self.assertEqual(s["result"]["reason"],
+                         "interval_not_elapsed")
+        self.assertEqual(self.dispatches(s), [])
+        self.assertFalse(any("api.github.com" in c["url"]
+                             for c in s["calls"]))
+
+    def test_tick_active_discovery_run_refuses(self):
+        s = self.out["tickActive"]
+        self.assertFalse(s["result"]["dispatched"])
+        self.assertEqual(s["result"]["reason"], "active_run_exists")
+        self.assertEqual(self.dispatches(s), [])
+
+    def test_token_fallback_fail_closed_and_precedence(self):
+        s = self.out["tickNoToken"]  # neither token name set
+        self.assertEqual(s["error"], "github_not_configured")
+        self.assertEqual(self.dispatches(s), [])
+        both = self.out["tickBothTokens"]
+        disp = self.dispatches(both)
+        self.assertEqual(len(disp), 1)
+        # GH_TOKEN_GORI / GH_REPO win when both pairs are set.
+        self.assertEqual(disp[0]["auth"], "Bearer gori-dummy")
+        self.assertIn("/repos/owner/repo-y/dispatches", disp[0]["url"])
+
+    def test_tick_epoch_mismatch_fail_closed(self):
+        s = self.out["tickEpochMismatch"]
+        self.assertEqual(s["error"], "epoch_mismatch")
+        self.assertFalse(any("api.github.com" in c["url"]
+                             for c in s["calls"]))
+
+    def test_trigger_discovery_mode(self):
+        s = self.out["trigDiscovery"]
+        self.assertEqual(s["status"], 200)
+        self.assertTrue(s["json"]["dispatched"])
+        self.assertEqual(s["json"]["mode"], "discovery")
+        disp = self.dispatches(s)
+        self.assertEqual(len(disp), 1)
+        self.assertEqual(disp[0]["body"]["event_type"], "discovery")
+        lock = self.lock_call(s)
+        self.assertEqual(lock["args"],
+                         ["trigger-now-discovery", "0"])
+        # Interval bypass only: no interval clause in the CAS.
+        self.assertNotIn("last_dispatch IS NULL", lock["sql"])
+
+    def test_trigger_mode_validation(self):
+        for name in ("trigBadMode", "trigDiscoveryShard",
+                     "trigDiscoveryDryType"):
+            with self.subTest(scenario=name):
+                s = self.out[name]
+                self.assertEqual(s["status"], 400)
+                self.assertEqual(s["calls"], [])
+        unauth = self.out["trigUnauthorized"]
+        self.assertEqual(unauth["status"], 401)
+        self.assertEqual(unauth["calls"], [])
+
+    def test_trigger_default_mode_is_migrate_unchanged(self):
+        s = self.out["trigDefaultMigrate"]
+        self.assertEqual(s["status"], 200)
+        disp = self.dispatches(s)
+        self.assertEqual(len(disp), 1)
+        self.assertEqual(disp[0]["body"]["event_type"], "migrate")
+        self.assertEqual(
+            disp[0]["body"]["client_payload"]["shard"], "2")
+        gets = [c["url"] for c in s["calls"]
+                if "/actions/workflows/" in c["url"]]
+        self.assertIn("/workflows/migrate.yml/runs", gets[0])
+        self.assertEqual(self.lock_call(s)["args"],
+                         ["trigger-now", "2"])
+
+
 class TestReadme(unittest.TestCase):
     def test_readme_covers_freeze_and_gaps(self):
         text = read(README)
         self.assertIn("schedules", text)
-        self.assertIn("[]", text)
-        self.assertIn("NOT deployed", text)
+        self.assertIn("[]", text)  # rollback freeze
+        self.assertIn("02:30", text)
+        self.assertIn("14:30", text)
+        self.assertIn("discovery.yml", text)
         self.assertIn("ADMIN_PROXY_SECRET", text)
         self.assertIn("EXPECTED_DB_EPOCH", text)
         self.assertIn("Rollback", text)

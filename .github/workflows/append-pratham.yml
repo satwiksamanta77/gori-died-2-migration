@@ -1,51 +1,49 @@
-# Gori died GATE4 pilot -- Pratham 10 ONLY, shard 0 ONLY.
+# Manual append wave -- shard 0, one topic, capped files per wave.
 #
-# Scope is hard-coded, not dispatch-configurable: topic_root 61731
-# (SSC Pratham 2026, head old_msg_id 64503), --pilot 100, --shard 0.
-# No other topic can be selected here: the Doubt topic (skip=1,
-# 4 pending held in queue) and every other pending topic are NOT in
-# this pilot. Discovery is plan-only and is NOT wired in here.
+# Filename and inputs are kept for compatibility (tests and operator
+# muscle memory reference them); this is no longer a one-off pilot.
+# Scope stays hard-coded in the job body (shard 0, single topic_root,
+# max_files input 1..100, optional exact placeholder_head after a
+# diag hang proof, prefetch_depth 0..2). No dispatch input can widen
+# the shard or topic. Normal ongoing copying is discovery + migrate
+# waves (see README.md / llms.txt); use this door for a bounded
+# manual append/recovery wave only.
 #
 # Doors: workflow_dispatch ONLY. No schedule, no
-# repository_dispatch, no push/pull_request trigger. The migrate
-# workflow stays disabled_manually and cron schedules stay [] --
-# this file does not enable either. Dispatching this workflow is a
-# separate, explicit operator decision; pushing it runs nothing.
+# repository_dispatch, no push/pull_request trigger. Pushing this
+# file runs nothing.
 #
 # Guards (fail closed, before checkout/engine):
-# - confirm must be exactly PILOT10 (both dry-run and execute).
+# - confirm must be exactly APPEND-PRATHAM (dry-run and execute).
 # - dry_run defaults true. Dry-run receives NO secret values: every
 #   secret env mapping below is conditional on dry_run=false and is
-#   '' otherwise, and the CLI runs --dry-run (sends=0, writes=0).
+#   '' otherwise, and the CLI runs --dry-run (sends=0, writes=0,
+#   live-read-required empty plan unless a plan file is supplied).
 # - Execute (dry_run=false) requires the repository variable
-#   vars.EXPECTED_DB_EPOCH non-empty; shell validation refuses
-#   otherwise, the CLI asserts it pre-claim (exit 4 missing /
-#   exit 3 mismatch) and the engine re-asserts in process. The
-#   epoch is never taken from dispatch inputs. This workflow does
-#   not set the variable.
-# - This is the documented break-glass manual door: it bypasses the
-#   panel/cron Workers' dispatch_lock and cron interval ONLY. It
-#   does NOT bypass epoch or per-topic claim fencing. Do not use it
-#   to race a panel/cron wave. Concurrency group gori2-shard-0 is
-#   shared with migrate shard 0, so pilot and migrate shard 0 can
-#   never run at the same time.
+#   vars.EXPECTED_DB_EPOCH non-empty (current epoch
+#   gori-2026-12-23-1); shell validation refuses otherwise, the CLI
+#   asserts it pre-claim (exit 4 missing / exit 3 mismatch) and the
+#   engine re-asserts in process. The epoch is never taken from
+#   dispatch inputs. This workflow does not set the variable.
+# - Break-glass manual door: it bypasses the panel/cron Workers'
+#   dispatch_lock and cron interval ONLY. It does NOT bypass epoch
+#   or per-topic claim fencing. Do not use it to race a panel/cron
+#   or discovery wave. Concurrency group gori2-shard-0 is shared
+#   with migrate shard 0, so they can never run at the same time.
 # - Session isolation: the single job receives ONLY
 #   TELEGRAM_SESSION_0, mapped to TELEGRAM_SESSION. No other shard
-#   session, no shared session, no MIGRATE_KEY, no WORKER_URL.
-#   BOT_TOKEN / TURSO_DB_TOKEN / TELEGRAM_API_HASH are shared
-#   secrets (GitHub cannot scope them per job) -- see README-DEPLOY
-#   shared-token risk note.
+#   session, no shared session. BOT_TOKEN / TURSO_DB_TOKEN /
+#   TELEGRAM_API_HASH are shared secrets (GitHub cannot scope them
+#   per job) -- see README-DEPLOY shared-token risk note.
 # - Budget 45 min < lease 60 min < job timeout 55 min.
 # - B6 (public repo): NO log artifact is uploaded; execute runs
 #   ::add-mask:: every secret value before the engine starts, and
 #   cli.log() redacts secrets/captions/filenames. Secrets are
 #   step-level env on the engine step only, never in run: text.
-# - Album rule: a grouped_id album straddling the pilot-10 cap is
-#   deferred whole, so a real pilot may confirm fewer than 10.
+# - Album rule: a grouped_id album straddling the file cap is
+#   deferred whole, so a wave may confirm fewer than max_files.
 #   Head-of-line: a missing/wrong-topic head parks, never skips.
-# - Action refs pinned to full commit SHAs (same as migrate.yml:
-#   checkout v7.0.1, setup-python v7.1.0).
-
+# - Action refs pinned to full commit SHAs (same as migrate.yml).
 name: append-pratham
 
 on:

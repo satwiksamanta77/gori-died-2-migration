@@ -1,9 +1,8 @@
-# Gori died migration workflow -- FIXED system, NOT YET ENABLED.
+# Gori died migration workflow -- FIXED system, daily automation era.
 #
-# FREEZE STATE: this file alone runs nothing. The live workflow in the
-# PUBLIC repo satwiksamanta77/gori-died-2-migration stays
-# disabled_manually until the USER enables it manually, after the
-# one-shard proof in the deploy runbook. There is deliberately NO
+# Daily new uploads are handled by discovery.yml (CF cron dispatch,
+# scan -> apply -> wave). This workflow is the manual/panel wave door.
+# There is deliberately NO
 # schedule trigger; the only doors are workflow_dispatch (manual) and
 # repository_dispatch type "migrate" (panel/cron Workers, behind the
 # single Turso dispatch_lock).
@@ -39,8 +38,7 @@
 #   budget 48 > lease 40).
 # - Action refs are pinned to full commit SHAs resolved via the
 #   GitHub API 2026-12-23 (checkout v7.0.1, setup-python v7.1.0).
-#   This file still runs nothing while the workflow is
-#   disabled_manually in the repo.
+#   Rollback: disable this workflow + cron schedules [] (README).
 # - B6 (public repo): NO log artifact is uploaded -- engine output
 #   lives only in the Actions log, and cli.log() redacts secrets /
 #   captions / filenames before printing. Dry-run runs receive NO
@@ -107,7 +105,10 @@ jobs:
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
-      GORI_DC_PORT: "443"  # GH runner: open 443; port 80 GetFile timeouts
+      GORI_DC_PORT: "443"  # GH runner open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate dispatch inputs
         shell: bash
@@ -208,6 +209,10 @@ jobs:
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate dispatch inputs
         shell: bash
@@ -308,6 +313,10 @@ jobs:
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate dispatch inputs
         shell: bash
@@ -408,6 +417,10 @@ jobs:
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate dispatch inputs
         shell: bash
@@ -508,6 +521,10 @@ jobs:
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"  # GH runner open 443; port 80 GetFile timeouts
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
     steps:
       - name: Validate dispatch inputs
         shell: bash

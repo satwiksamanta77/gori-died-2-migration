@@ -23,8 +23,10 @@
 // Keep the two copies identical; tests assert the key invariants.
 //
 // Doors unified here (docs/PANEL_CRON_SITE_PATCHES.md sections 5, 10):
-// panel Wave, cron tick and /trigger-now ALL go through dispatchWave(),
-// which takes the single Turso dispatch_lock CAS before dispatching.
+// panel Wave and /trigger-now mode=migrate go through dispatchWave();
+// the cron tick and /trigger-now mode=discovery go through
+// dispatchDiscovery(). Both take the single Turso dispatch_lock CAS
+// before dispatching, so no two doors can dispatch at once.
 // There is no second database and no fallback store: if TURSO_URL is
 // missing or the DB epoch does not match, dispatch refuses (fail
 // closed) instead of writing somewhere else.
@@ -32,6 +34,9 @@
 
 const GH_REPO_DEFAULT = "satwiksamanta77/gori-died-2-migration";
 const GH_WORKFLOW_FILE = "migrate.yml";
+const GH_DISCOVERY_WORKFLOW_FILE = "discovery.yml";
+const GH_WORKFLOW_FILES = new Set(
+  [GH_WORKFLOW_FILE, GH_DISCOVERY_WORKFLOW_FILE]);
 const ACTIVE_RUN_STATUSES = new Set([
   "queued", "waiting", "pending", "requested", "in_progress",
 ]);
@@ -263,33 +268,52 @@ async function readDispatchState(env) {
 
 // --- GitHub ------------------------------------------------------------
 
+// Live binding names differ per Worker: panel has GH_TOKEN_GORI,
+// cron has GITHUB_PAT (secret) + GITHUB_REPO (plain). Accept either
+// name pair in both files so the shared core stays identical;
+// neither token set = refuse (fail closed). GH_TOKEN_GORI wins if
+// both are set.
+function githubRepo(env) {
+  return env.GH_REPO || env.GITHUB_REPO || GH_REPO_DEFAULT;
+}
+
 function githubHeaders(env) {
-  if (!env.GH_TOKEN_GORI) {
+  const token = env.GH_TOKEN_GORI || env.GITHUB_PAT;
+  if (!token) {
     throw new DispatchError("github_not_configured", 503,
-      "GH_TOKEN_GORI missing; refusing to dispatch");
+      "GH_TOKEN_GORI/GITHUB_PAT missing; refusing to dispatch");
   }
   return {
-    "authorization": "Bearer " + env.GH_TOKEN_GORI,
+    "authorization": "Bearer " + token,
     "accept": "application/vnd.github+json",
     "x-github-api-version": "2022-11-28",
     "user-agent": "gori-died-dispatch-worker",
   };
 }
 
-// Count active migrate.yml runs, paginating fully. The old per_page=30
-// first-page check missed waiting/pending runs and let a stale queued
-// run wake up as an extra wave.
-async function countActiveRuns(env) {
-  const repo = env.GH_REPO || GH_REPO_DEFAULT;
+// Count active runs of one workflow file (migrate.yml by default,
+// discovery.yml for the discovery door), paginating fully. The old
+// per_page=30 first-page check missed waiting/pending runs and let a
+// stale queued run wake up as an extra wave. Unknown workflow file
+// = refuse, so a caller typo cannot check the wrong workflow and
+// dispatch anyway.
+async function countActiveRuns(env,
+    workflowFile = GH_WORKFLOW_FILE) {
+  if (!GH_WORKFLOW_FILES.has(workflowFile)) {
+    throw new DispatchError("github_not_configured", 503,
+      "unknown workflow file; refusing to dispatch");
+  }
+  const repo = githubRepo(env);
+  const headers = githubHeaders(env);
   let active = 0;
   for (let page = 1; page <= 10; page++) {
     const url = "https://api.github.com/repos/" + repo
-      + "/actions/workflows/" + GH_WORKFLOW_FILE
+      + "/actions/workflows/" + workflowFile
       + "/runs?per_page=100&page=" + page;
     let res;
     try {
       res = await fetch(url, {
-        headers: githubHeaders(env),
+        headers,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
     } catch {
@@ -314,14 +338,15 @@ async function countActiveRuns(env) {
 }
 
 async function dispatchShard(env, shard, opts) {
-  const repo = env.GH_REPO || GH_REPO_DEFAULT;
+  const repo = githubRepo(env);
+  const headers = { ...githubHeaders(env),
+    "content-type": "application/json" };
   let res;
   try {
     res = await fetch(
       "https://api.github.com/repos/" + repo + "/dispatches", {
         method: "POST",
-        headers: { ...githubHeaders(env),
-          "content-type": "application/json" },
+        headers,
         body: JSON.stringify({
           event_type: "migrate",
           client_payload: {
@@ -388,6 +413,92 @@ async function dispatchWave(env, opts) {
       dispatched: results.some((r) => r.ok),
       dry_run: opts.dryRun,
       results,
+    };
+  } finally {
+    // Best-effort fenced release; expiry (600s) is the backstop.
+    await releaseDispatchLock(env, lock).catch(() => {});
+  }
+}
+
+// --- the discovery door (daily cron tick) ------------------------------
+// One repository_dispatch "discovery" with payload {dry_run} only;
+// discovery.yml owns scan/apply and its own shard-0 wave. Same
+// epoch + dispatch_lock CAS + active-run discipline as dispatchWave,
+// but the active check is against discovery.yml: an active migrate
+// run does not block discovery and vice versa (the lock still
+// serializes the dispatch moments themselves). Recorded as shards
+// [0] so the lock row / status shape is unchanged.
+async function dispatchDiscoveryEvent(env, dryRun) {
+  const repo = githubRepo(env);
+  const headers = { ...githubHeaders(env),
+    "content-type": "application/json" };
+  let res;
+  try {
+    res = await fetch(
+      "https://api.github.com/repos/" + repo + "/dispatches", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          event_type: "discovery",
+          client_payload: { dry_run: dryRun },
+        }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+  } catch {
+    return { shard: 0, mode: "discovery", ok: false, status: 0,
+      error: "fetch_failed" };
+  }
+  // 204 = accepted by GitHub, NOT proof a run started (see
+  // dispatchShard). Run-appearance polling is a deploy-time gap.
+  return { shard: 0, mode: "discovery",
+    ok: res.status === 204, status: res.status };
+}
+
+// opts: { holder?, dryRun, minIntervalSec? } -- holder defaults to
+// "cron-discovery"; dryRun is dry-run unless exactly false;
+// minIntervalSec defaults to 0 (manual door bypasses interval only),
+// the cron tick passes its configured interval, enforced in the CAS.
+// Throws DispatchError on config/epoch/upstream failures (fail
+// closed, nothing dispatched).
+export async function dispatchDiscovery(env, opts) {
+  await assertEpoch(env);
+  const holder = opts.holder || "cron-discovery";
+  const dryRun = opts.dryRun !== false;
+  const minIntervalSec = opts.minIntervalSec || 0;
+  const lock = await acquireDispatchLock(
+    env, holder, [0], minIntervalSec);
+  if (!lock) {
+    // Classify for the caller only (never a gate), as dispatchWave.
+    let reason = "lock_held";
+    if (minIntervalSec > 0) {
+      const state = await readDispatchState(env).catch(() => null);
+      if (state && state.lastDispatch
+          && Math.floor(Date.now() / 1000) - state.lastDispatch
+            < minIntervalSec) {
+        reason = "interval_not_elapsed";
+      }
+    }
+    return { dispatched: false, mode: "discovery", reason,
+      results: [] };
+  }
+  try {
+    const active = await countActiveRuns(
+      env, GH_DISCOVERY_WORKFLOW_FILE);
+    if (active > 0) {
+      const results = [{ shard: 0, mode: "discovery", ok: false,
+        status: 0, error: "active_run_exists" }];
+      await recordDispatchResults(env, lock, results);
+      return { dispatched: false, mode: "discovery",
+        reason: "active_run_exists", active, results };
+    }
+    const result = await dispatchDiscoveryEvent(env, dryRun);
+    await recordDispatchResults(env, lock, [result]);
+    return {
+      dispatched: result.ok,
+      mode: "discovery",
+      dry_run: dryRun,
+      shards: [0],
+      results: [result],
     };
   } finally {
     // Best-effort fenced release; expiry (600s) is the backstop.
