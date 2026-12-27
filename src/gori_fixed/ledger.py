@@ -743,17 +743,19 @@ class Ledger:
             if status not in ("pending", "skipped"):
                 raise ValueError("discovery insert status must be "
                                  "pending or skipped")
+            size = it.get("size", 0) if isinstance(it, dict) else 0
+            size = size if isinstance(size, int) and size > 0 else 0
             rows.append((topic_root, old,
                          SourceMessage(topic_root, old).idempotency_key,
-                         status, kind[:32], now))
+                         status, kind[:32], kind[:32], size, now))
         inserted = 0
         self.db.execute("BEGIN IMMEDIATE")
         try:
             for i in range(0, len(rows), MANIFEST_CHUNK):
                 cur = self.db.executemany(
                     "INSERT OR IGNORE INTO uploads(topic_root,old_msg_id,"
-                    "idempotency_key,fingerprint,status,media_kind,"
-                    "updated_at) VALUES (?,?,?,'',?,?,?)",
+                    "idempotency_key,fingerprint,status,media_kind,kind,"
+                    "size,updated_at) VALUES (?,?,?,'',?,?,?,?,?)",
                     rows[i:i + MANIFEST_CHUNK])
                 inserted += cur.rowcount
             if inserted:

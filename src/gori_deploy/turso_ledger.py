@@ -1156,21 +1156,26 @@ class TursoLedger:
             if status not in ("pending", "skipped"):
                 raise ValueError("discovery insert status must be "
                                  "pending or skipped")
+            kind = kind[:32] if isinstance(kind, str) else ""
+            size = it.get("size", 0) if isinstance(it, dict) else 0
+            size = size if isinstance(size, int) and size > 0 else 0
+            # kind/size MUST be non-NULL: topic_stats triggers compute
+            # (status='done' AND kind='video'); kind NULL makes that
+            # NULL and confirm-done fails NOT NULL (live 2026-12-27).
             rows.append((topic_root, old,
                          SourceMessage(topic_root, old).idempotency_key,
-                         status,
-                         kind[:32] if isinstance(kind, str) else "", now))
+                         status, kind, kind, size, now))
 
         def unit(s):
             inserted = 0
             for i in range(0, len(rows), 100):
                 chunk = rows[i:i + 100]
                 values = ", ".join(
-                    ["(?, ?, ?, '', ?, ?, ?)"] * len(chunk))
+                    ["(?, ?, ?, '', ?, ?, ?, ?, ?)"] * len(chunk))
                 r = s.execute(
                     "INSERT OR IGNORE INTO uploads (topic_root, "
                     "old_msg_id, idempotency_key, fingerprint, status, "
-                    f"media_kind, updated_at) VALUES {values}",
+                    f"media_kind, kind, size, updated_at) VALUES {values}",
                     tuple(v for row in chunk for v in row))
                 inserted += r.rows_written
             if inserted:
