@@ -2645,8 +2645,16 @@ class TelethonTransport:
         server_count = None
         max_pages = 50 if source else 20
         for _page in range(max_pages):
-            request = functions.channels.GetForumTopicsRequest(
-                channel=chat, offset_date=0,
+            # Telethon 1.46: messages.GetForumTopicsRequest(peer=...).
+            # channels.* does not exist (live dry run 52148400687
+            # AttributeError, writes 0). Fail loud if neither exists.
+            req_cls = getattr(functions.messages,
+                              "GetForumTopicsRequest", None)
+            if req_cls is None:
+                raise SourceScanIncomplete(
+                    "telethon has no messages.GetForumTopicsRequest")
+            request = req_cls(
+                peer=chat, offset_date=0,
                 offset_id=offset_id, offset_topic=offset_topic, limit=100)
             try:
                 result = self._call(client, request, phase="read")
