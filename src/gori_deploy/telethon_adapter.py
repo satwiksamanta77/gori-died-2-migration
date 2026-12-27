@@ -2641,7 +2641,7 @@ class TelethonTransport:
         chat = self.dest_chat_id if chat_id is None else chat_id
         source = chat_id is not None
         topics, seen = [], set()
-        offset_topic, offset_id = 0, 0
+        offset_topic, offset_id, offset_date = 0, 0, 0
         server_count = None
         max_pages = 50 if source else 20
         for _page in range(max_pages):
@@ -2654,7 +2654,7 @@ class TelethonTransport:
                 raise SourceScanIncomplete(
                     "telethon has no messages.GetForumTopicsRequest")
             request = req_cls(
-                peer=chat, offset_date=0,
+                peer=chat, offset_date=offset_date,
                 offset_id=offset_id, offset_topic=offset_topic, limit=100)
             try:
                 result = self._call(client, request, phase="read")
@@ -2683,10 +2683,21 @@ class TelethonTransport:
             if len(batch) < 100:
                 break
             offset_topic = batch[-1][0]
-            # Dest keeps its historical offset_id (topic id). Source
-            # prefers the last top_message, the documented cursor.
-            offset_id = (batch[-1][4] if source and batch[-1][4]
+            # Cursor is (offset_date, offset_id, offset_topic): date
+            # of the last topic's top message. offset_date=0 repeats
+            # page 1 (live dry run 52148575177: 101 collected then a
+            # no-new page). Dates come from result.messages.
+            offset_id = (batch[-1][4] if batch[-1][4]
                          else batch[-1][0])
+            dates = {}
+            for m in _as_list(_get(result, "messages")):
+                mid = _as_int(_get(m, "id"))
+                d = _get(m, "date")
+                ts = int(d.timestamp()) if hasattr(d, "timestamp") \
+                    else _as_int(d)
+                if mid and ts:
+                    dates[mid] = ts
+            offset_date = dates.get(offset_id, offset_date)
         else:
             if source:
                 raise SourceScanIncomplete(
