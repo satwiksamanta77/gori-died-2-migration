@@ -610,8 +610,12 @@ class WorkflowYamlTest(unittest.TestCase):
         self.assertIn("GORI_DISCOVERY_APPLY_CONFIRM=1", y)
         self.assertIn("steps.discovery.outputs.pending_after", y)
         self.assertIn("--shard 0 --execute", y)
-        self.assertIn("--pilot 200 --budget-minutes 45 "
+        # Wave pilot defaults 200 (cron payload cannot change it);
+        # manual dispatch may scope wave to one topic for pilots.
+        self.assertIn('--pilot "$WAVE_PILOT" --budget-minutes 45 '
                       "--lease-minutes 60", y)
+        self.assertIn("wave_topic", y)
+        self.assertIn("inputs.wave_pilot || '200'", y)
         self.assertIn("success-with-park", y)
         # Wave secrets conditional on explicit dry_run=false, and
         # BOT_TOKEN exists only on the wave step (discovery never

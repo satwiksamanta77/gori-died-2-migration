@@ -46,6 +46,16 @@ on:
         type: boolean
         default: true
         required: true
+      wave_topic:
+        description: "Manual pilot only: copy wave limited to this topic_root (empty = all). Cron payload cannot set this."
+        type: string
+        default: ""
+        required: false
+      wave_pilot:
+        description: "Manual pilot cap for copy wave (default 200). Cron payload cannot set this."
+        type: string
+        default: "200"
+        required: false
 
 permissions:
   contents: read
@@ -64,6 +74,8 @@ jobs:
       # would swallow it and silently force dry-run). Missing payload
       # value -> empty -> shell defaults to dry-run true.
       DRY_RUN_RAW: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+      WAVE_TOPIC_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.wave_topic || '' }}
+      WAVE_PILOT_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.wave_pilot || '200' }}
       # Epoch ONLY from the repository variable. A client_payload
       # epoch is deliberately never read: payload cannot override it.
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
@@ -80,6 +92,12 @@ jobs:
           dry_run="${DRY_RUN_RAW:-true}"
           [[ "$dry_run" =~ ^(true|false)$ ]] || { echo "::error::invalid dry_run"; exit 1; }
           if [ "$dry_run" = "false" ] && [ -z "${EXPECTED_DB_EPOCH:-}" ]; then echo "::error::EXPECTED_DB_EPOCH repository variable required for apply (fail closed)"; exit 1; fi
+          wave_topic="${WAVE_TOPIC_RAW:-}"
+          wave_pilot="${WAVE_PILOT_RAW:-200}"
+          [[ "$wave_topic" =~ ^[0-9]*$ ]] || { echo "::error::invalid wave_topic"; exit 1; }
+          [[ "$wave_pilot" =~ ^[0-9]+$ ]] && [ "$wave_pilot" -ge 1 ] && [ "$wave_pilot" -le 1000 ] || { echo "::error::invalid wave_pilot"; exit 1; }
+          echo "WAVE_TOPIC=$wave_topic" >> "$GITHUB_ENV"
+          echo "WAVE_PILOT=$wave_pilot" >> "$GITHUB_ENV"
           echo "DRY_RUN=$dry_run" >> "$GITHUB_ENV"
           echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
           echo "validated discovery dry_run=$dry_run shard=0"
@@ -168,8 +186,9 @@ jobs:
           done
           export GORI_EXECUTE_CONFIRM=1
           set +e
-          PYTHONPATH=src python -m gori_deploy.cli --shard 0 --execute \
-            --pilot 200 --budget-minutes 45 --lease-minutes 60
+          wave_args=(--shard 0 --execute --pilot "$WAVE_PILOT" --budget-minutes 45 --lease-minutes 60)
+          if [ -n "${WAVE_TOPIC:-}" ]; then wave_args+=(--topic "$WAVE_TOPIC"); fi
+          PYTHONPATH=src python -m gori_deploy.cli "${wave_args[@]}"
           code=$?
           set -e
           if [ "$code" = "2" ]; then
