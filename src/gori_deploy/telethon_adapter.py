@@ -444,8 +444,10 @@ def _attr_fields(doc):
 def extract_message_fields(msg) -> dict:
     """Telethon-like message -> plain fields + guarantees classification.
 
-    Kind order: service > poll > sticker > voice > animation > video >
-    audio > photo > document > webpage > text > unknown. Webpage with
+    Kind order: poll > sticker > voice > animation > video > audio >
+    photo > document > service > webpage > text > unknown: media
+    wins over the service flag so service+media copies as media and
+    never seals skipped; pure service stays service. Webpage with
     attached media is a document; webpage with only text is a text copy;
     anything unrecognised is media_kind='unknown' so the engine parks.
     """
@@ -534,8 +536,8 @@ def extract_message_fields(msg) -> dict:
         else:
             raw["media_kind"] = "unknown"
     elif any(flags.values()) or media is not None:
-        for name in ("service", "poll", "sticker", "voice", "animation",
-                     "video", "audio", "photo", "document"):
+        for name in ("poll", "sticker", "voice", "animation",
+                     "video", "audio", "photo", "document", "service"):
             if flags[name]:
                 raw["media_kind"] = name
                 break
@@ -2607,6 +2609,11 @@ class TelethonTransport:
         client = self._require_client()
         force_dc_port(client, self.dc_port)
         chat = self.dest_chat_id if chat_id is None else chat_id
+        if chat_id is not None:
+            # Source listing is raw-paging-only: the high-level path
+            # has no paging/count proof, and a partial source list
+            # silently drops topics (audit 2026-12-27).
+            return self._list_forum_topics_raw(chat_id=chat_id)
         for name in ("get_forum_topics", "list_topics", "find_topics"):
             func = getattr(client, name, None)
             if not callable(func):
@@ -2697,17 +2704,26 @@ class TelethonTransport:
                     else _as_int(d)
                 if mid and ts:
                     dates[mid] = ts
-            offset_date = dates.get(offset_id, offset_date)
+            new_offset_date = dates.get(offset_id, 0)
+            if source and not new_offset_date:
+                raise SourceScanIncomplete(
+                    "source forum-topic paging cursor has no date "
+                    f"for offset_id {offset_id} on a full page; "
+                    "refusing a possibly stalled/partial list")
+            offset_date = new_offset_date or offset_date
         else:
             if source:
                 raise SourceScanIncomplete(
                     f"source forum-topic paging hit the {max_pages}-page "
                     "cap on a full page; topic list may be partial, "
                     "refusing")
-        if source and server_count is not None \
-                and server_count > len(topics):
+        if source and server_count is None:
             raise SourceScanIncomplete(
-                f"source forum-topic count {server_count} exceeds "
+                "source forum-topic paging returned no server count; "
+                "completeness unprovable, refusing the list")
+        if source and server_count != len(topics):
+            raise SourceScanIncomplete(
+                f"source forum-topic count {server_count} != "
                 f"{len(topics)} collected; refusing a partial list")
         return topics
 

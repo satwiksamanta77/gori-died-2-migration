@@ -233,7 +233,7 @@ class TursoLedgerTest(unittest.TestCase):
         with self.assertRaises(ValueError):  # budget must be < lease
             self.ledger.claim(100, "w", 40, 48, now=1000.0)
         self.assertIsNone(self.ledger.claim(200, "w", 100, 10,
-                                            now=1000.0))  # open topic
+                                            now=1000.0))  # open+override, unmapped
         self.assertIsNone(self.ledger.claim(300, "w", 100, 10,
                                             now=1000.0))  # skipped
         # Stale legacy claim (NULL lease) is claimable, token minted.
@@ -242,7 +242,9 @@ class TursoLedgerTest(unittest.TestCase):
         t = self.ledger.topic(100)
         self.assertEqual((t["topic_root"], t["dest_topic_id"],
                           t["allowed"]), (100, 9001, 1))
-        self.assertEqual(self.ledger.topic(200)["allowed"], 0)
+        # allow_override=1 honoured (2026-12-27): open topic 200 is
+        # allowed, but claim above still refused: no dest mapping.
+        self.assertEqual(self.ledger.topic(200)["allowed"], 1)
 
     def test_release_unconfirmed_quarantines(self):
         c = self.claim100()

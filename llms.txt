@@ -27,14 +27,22 @@ session-test, residue-cleanup).
 ## Automation contract (the only schedule)
 - Cloudflare cron Worker dispatches .github/workflows/discovery.yml
   at 02:30 UTC and 14:30 UTC (cron: 30 2 * * * ; 30 14 * * *).
-- discovery.yml: ONE shard-0 job. scan source closed topics/messages
+- discovery.yml: ONE shard-0 job. scan eligible source topics/messages
   -> apply diff to ledger -> copy wave capped pilot 200.
-  Apply is idempotent INSERT OR IGNORE on (topic_root, old_msg_id);
-  settled rows untouched; new closed topics land held skip=1 /
-  allowed=0 until operator maps dest + unskips; open/held/unknown
-  excluded with reason; identity = topic_root (rename only reported);
-  dedupe by old_msg_id never fingerprint (legit repeats preserved);
-  topic-root service message not planned as media.
+  Eligibility = src/gori_fixed/topic_policy.py (user 2026-12-27):
+  hard-skip ONLY 1,37758,37761,93448,105647,141377 (never scanned/
+  copied); START open 120116,120122,124552,125300,129396,130231,
+  132517,133409,138930,139798,141258,141767 + held closed 141378,
+  141379; closed topics and allow_override=1 topics eligible;
+  operator-held count-only visible; auto-park (park_reason auto_*)
+  distinct from operator hold, stays scannable, dest auto-create
+  (intent+random_id dup guard) + unskip when media exists; empty
+  new topics auto-park skip=0 scannable. Apply idempotent INSERT OR
+  IGNORE on (topic_root, old_msg_id); bounds isolated per topic
+  (chunk + resume watermark, total-bound deferral rotates, foreign
+  parks one topic); below-watermark rotating audit; closed flag +
+  rename refreshed both ways; service+media -> pending, pure
+  service skipped; source topic list raw-paging + count proof.
 - After any wave: box catalog auto-supplement (topic_stats, FTS5,
   topic-bound signed URLs). Without it new files stream-404.
   A wave is not done until supplement ran.

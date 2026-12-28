@@ -37,9 +37,11 @@ Operator (break-glass) ─── workflow_dispatch ──▶ migrate / append-pr
 
 - **Discovery (daily automation):** the Cloudflare cron Worker
   dispatches `.github/workflows/discovery.yml` at **02:30 and 14:30
-  UTC**. One shard-0 job: scan the source for new/changed closed
-  topics and messages, apply the diff to the ledger (idempotent
-  inserts; new topics land held until mapped), then run a copy wave
+  UTC**. One shard-0 job: scan the source for new/changed eligible
+  topics and messages (topic_policy: closed + allow_override=1 +
+  start-listed open/held, hard-skip list excluded), apply the diff
+  to the ledger (idempotent inserts; new topics auto-create dest +
+  unskip, duplicate-guarded), then run a copy wave
   capped at **pilot 200**. Nothing else is scheduled.
 - **Migrate waves:** `.github/workflows/migrate.yml` runs only when
   dispatched — by the panel Worker (behind the single Turso

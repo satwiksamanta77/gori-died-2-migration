@@ -779,9 +779,9 @@ class Engine:
         if self.cfg.expected_epoch is not None:
             self.ledger.assert_epoch(self.cfg.expected_epoch)
         t = self.ledger.topic(claim.topic_root)
-        if not t or not t["closed"] or not t["allowed"]:
+        if not t or not t["allowed"]:
             result.parked_at = -1
-            result.reason = "not in closed-topic allowlist; refusing"
+            result.reason = "not in topic allowlist; refusing"
             return result
         dest_error = self._dest_mapping_error(claim, dest_topic_id)
         if dest_error:
@@ -1002,7 +1002,7 @@ class Engine:
                     and msg.kind != "missing"
                     and msg.media_kind != "unknown"):
                 t_now = self.ledger.topic(claim.topic_root)
-                if not t_now or not t_now["closed"] or not t_now["allowed"]:
+                if not t_now or not t_now["allowed"]:
                     result.parked_at, result.reason = msg.old_msg_id, "topic disallowed mid-copy; stopping"
                     return result
             if msg.kind == "missing" or msg.media_kind == "unknown":
@@ -1205,7 +1205,7 @@ class Engine:
         resumes by adoption, never by splitting/re-posting singles.
         Returns True if the topic must stop (parked)."""
         t_now = self.ledger.topic(claim.topic_root)
-        if not t_now or not t_now["closed"] or not t_now["allowed"]:
+        if not t_now or not t_now["allowed"]:
             result.parked_at = album[0].old_msg_id
             result.reason = "topic disallowed mid-copy; stopping"
             return True

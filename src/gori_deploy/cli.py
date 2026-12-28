@@ -422,7 +422,9 @@ def discover_plan(args):
     plan = plan_discovery(snap.get("source_topics") or [],
                           snap.get("source_messages") or [],
                           snap.get("ledger_topics") or [],
-                          snap.get("ledger_uploads") or [])
+                          snap.get("ledger_uploads") or [],
+                          held_messages=snap.get("held_messages"),
+                          scan_meta=snap.get("meta"))
     log("discover_plan", counts=plan["counts"], writes=0, sends=0)
     # Titles/content hashed for public logs (B6 redaction); ids,
     # counts and reasons stay readable for the operator decision.
@@ -564,7 +566,9 @@ def discover_live(args, env=None, ledger=None, transport=None):
         plan = plan_discovery(snap["source_topics"],
                               snap["source_messages"],
                               snap["ledger_topics"],
-                              snap["ledger_uploads"])
+                              snap["ledger_uploads"],
+                              held_messages=snap.get("held_messages"),
+                              scan_meta=snap["meta"])
         report = plan_report(plan)
         pending_before = snap["meta"]["pending_mapped_before"]
         log("discover_live", mode="apply" if apply_mode else "dry",
@@ -584,6 +588,14 @@ def discover_live(args, env=None, ledger=None, transport=None):
             new_topics_held=report["new_topics_held"],
             empty_park=report["empty_park"],
             renamed=report["renamed"],
+            dest_create=report["dest_create"],
+            unskip=report["unskip"],
+            requeue=report["requeue"],
+            held_accumulation=report["held_accumulation"],
+            scan_chunks=report["scan_chunks"],
+            scan_parked=snap["meta"]["scan_parked"],
+            scan_deferred=snap["meta"]["scan_deferred"],
+            audit_topics=snap["meta"]["audit_topics"],
             excluded=report["excluded"],
             conflicts=report["conflicts"])
         if not apply_mode:
@@ -633,8 +645,16 @@ def discover_live(args, env=None, ledger=None, transport=None):
             if not ledger.assert_dispatch(DISCOVERY_LOCK_HOLDER, token):
                 log("loop_alarm", kind="dispatch_lock_lost", writes=0)
                 return 3
+            dest_creator = None
+            if callable(getattr(transport, "create_topic", None)) \
+                    and callable(getattr(transport, "find_topics", None)):
+                from gori_fixed.engine import Engine, EngineConfig
+                _engine = Engine(ledger, transport, EngineConfig(
+                    expected_epoch=expected_epoch))
+                dest_creator = _engine.ensure_dest_topic
             try:
-                applied = apply_plan(ledger, plan, env=env)
+                applied = apply_plan(ledger, plan, env=env,
+                                     dest_creator=dest_creator)
             except DiscoveryRefused as exc:
                 log("config_error", error=str(exc))
                 return 4
@@ -668,6 +688,10 @@ def discover_live(args, env=None, ledger=None, transport=None):
               f"{applied['new_media_inserted']} empty_parked="
               f"{applied['empty_parked']} renamed={applied['renamed']} "
               f"topic_updates={applied['topic_updates']} "
+              f"dest_created={applied['dest_created']} "
+              f"dest_parked={len(applied['dest_create_parked'])} "
+              f"unskipped={applied['unskipped']} "
+              f"requeued={applied['requeued']} "
               f"pending_after={pending_after}.")
         return 0 if released else 3
     finally:
@@ -777,8 +801,8 @@ def execute(args, env=None, ledger=None, transport=None):
     except FencingError as exc:
         log("loop_alarm", kind="epoch_mismatch", error=str(exc))
         return 3
-    # Allowlist mapping comes from the ledger (closed+allowed topics
-    # with a dest mapping), never from titles at copy time.
+    # Allowlist mapping comes from the ledger (policy-allowed topics
+    # with a dest mapping; open allowlisted included), never titles.
     topic_entries = ([ledger.topic(args.topic)] if args.topic
                      else ledger.pending_topics(limit=20))
     topic_entries = [t for t in topic_entries if t]
@@ -786,8 +810,7 @@ def execute(args, env=None, ledger=None, transport=None):
         from .telethon_adapter import TelethonTransport
         allowed = {t["topic_root"]: t["dest_topic_id"]
                    for t in topic_entries
-                   if t.get("closed") and t.get("allowed")
-                   and t.get("dest_topic_id")}
+                   if t.get("allowed") and t.get("dest_topic_id")}
         transport = TelethonTransport.from_env(
             session_env=args.session_env, environ=env,
             allowed_topics=allowed)
@@ -853,9 +876,9 @@ def _execute_connected(args, ledger, transport, topic_entries,
             break
         topic_root = entry["topic_root"]
         topic = ledger.topic(topic_root)
-        if not topic or not topic.get("closed") or not topic.get("allowed"):
+        if not topic or not topic.get("allowed"):
             log("topic_refused", topic_root=topic_root,
-                reason="not closed+allowed")
+                reason="not policy-allowed")
             continue
         dest_topic_id = topic.get("dest_topic_id")
         if not dest_topic_id:

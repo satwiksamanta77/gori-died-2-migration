@@ -58,13 +58,13 @@ Schema mapping (post-migration; see ../../turso/migration.sql)
 --------------------------------------------------------------
 Legacy names are KEPT in the DB; this layer aliases them:
 ``topics.old_root`` -> ``topic_root``, ``topics.new_topic_id`` ->
-``dest_topic_id``. ``allowed`` is computed, never stored:
-``allowed = (closed = 1 AND skip = 0)``. ``allow_override`` is a
-legacy panel flag and is deliberately NOT consulted: it must not make
-a non-closed (General/open/chat) topic claimable, and a skipped topic
-stays unclaimable until ``skip`` itself is cleared by an approved
-panel action. The raw flag is still returned in topic dicts so the
-panel can display it. Legacy upload statuses ``pending``/``failed``
+``dest_topic_id``. ``allowed`` is computed, never stored, by
+gori_fixed.topic_policy: not hard-skip, skip=0, and (closed=1 OR
+allow_override=1 OR start-listed). ``allow_override`` is the panel
+start flag, honoured again per user decision 2026-12-27; hard-skip
+roots stay unclaimable even with allow_override=1, and a skipped
+topic stays unclaimable until unskip (discovery auto-start after
+dest mapping, or an approved panel action). Legacy upload statuses ``pending``/``failed``
 are unsettled (the 678 pending rows are adoptable intent); settled is
 ``done``/``dead``/``skipped`` exactly as the sqlite reference ledger.
 A NULL ``lease_expires_at`` means unclaimed or a pre-migration stale
@@ -120,6 +120,7 @@ from typing import Callable, Iterable, Optional
 
 from gori_fixed.models import (Claim, FencingError, HeadOfLineError,
                                LeaseLost, SlotClaim, SourceMessage)
+from gori_fixed.topic_policy import allowed_sql, is_hard_skip
 
 SETTLED = ("done", "dead", "skipped")
 WRITABLE_SETTLED = ("done", "dead")
@@ -604,7 +605,7 @@ class TursoClient:
 _TOPIC_COLS = (
     "old_root AS topic_root, old_root, title, new_topic_id AS dest_topic_id, "
     "new_topic_id, dest_title, closed, skip, allow_override, "
-    "(closed = 1 AND skip = 0) AS allowed, COALESCE(cursor, 0) AS cursor, "
+    + allowed_sql() + " AS allowed, COALESCE(cursor, 0) AS cursor, "
     "top_msg, claimed_by, claimed_at, fencing_token, lease_expires_at, "
     "status, park_old_msg_id, park_reason, retry_after, park_count")
 _UPLOAD_COLS = (
@@ -833,7 +834,8 @@ class TursoLedger:
                     "UPDATE topics SET claimed_by=?, claimed_at=?, "
                     "fencing_token=fencing_token+1, lease_expires_at=?, "
                     "status='claimed' "
-                    "WHERE old_root=? AND closed=1 AND skip=0 "
+                    "WHERE old_root=? AND " + allowed_sql()
+                    + " AND new_topic_id IS NOT NULL "
                     "AND COALESCE(status, 'open') != 'quarantined' "
                     "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
                     "RETURNING fencing_token, lease_expires_at",
@@ -1179,18 +1181,25 @@ class TursoLedger:
                     tuple(v for row in chunk for v in row))
                 inserted += r.rows_written
             if inserted:
+                # Clear empty parks only; never erase the auto_new
+                # awaiting-dest marker (keeps topic scannable vs an
+                # operator hold until dest-create + unskip lands).
                 s.execute(
                     "UPDATE topics SET park_reason='', retry_after=NULL "
-                    "WHERE old_root=? AND park_old_msg_id IS NULL",
+                    "WHERE old_root=? AND park_old_msg_id IS NULL "
+                    "AND park_reason IN ('', 'empty_closed_topic', "
+                    "'auto_empty_topic')",
                     (topic_root,), idempotent=True)
             return inserted
         return self.client.run_transaction(unit)
 
     def upsert_discovered_topic(self, topic_root, title, closed=True,
-                                held=True, top_msg=None):
-        """Insert discovered topic HELD (skip=1) or refresh title/
-        top_msg of a known one. Never flips closed/skip on an
-        existing topic. True only when a new row was inserted."""
+                                held=True, top_msg=None,
+                                allow_override=0, park_reason=""):
+        """Insert discovered topic (held=auto-park skip=1 with an
+        auto_* park_reason, or held=False skip=0 empty auto-park) or
+        refresh title/top_msg of a known one. Never flips skip/closed
+        on an existing topic here. True only when a row inserted."""
         _pos_int("topic_root", topic_root)
         if not isinstance(title, str):
             raise ValueError("title must be str")
@@ -1200,8 +1209,11 @@ class TursoLedger:
         def unit(s):
             r = s.execute(
                 "INSERT OR IGNORE INTO topics (old_root, title, closed, "
-                "skip, top_msg) VALUES (?, ?, ?, 1, ?)",
-                (topic_root, title, int(bool(closed)), top_msg))
+                "skip, allow_override, park_reason, top_msg) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (topic_root, title, int(bool(closed)),
+                 1 if held else 0, int(bool(allow_override)),
+                 str(park_reason or "")[:500], top_msg))
             if r.rows_written == 1:
                 return True
             s.execute(
@@ -1213,6 +1225,44 @@ class TursoLedger:
                 idempotent=True)
             return False
         return self.client.run_transaction(unit)
+
+    def unskip_topic(self, topic_root, allow_override=0):
+        """Start a topic: skip=0, record allow_override, clear park.
+        Refuses hard-skip roots outright."""
+        _pos_int("topic_root", topic_root)
+        if is_hard_skip(topic_root):
+            return False
+        r = self.client.execute(
+            "UPDATE topics SET skip=0, "
+            "allow_override=CASE WHEN ? THEN 1 ELSE allow_override END, "
+            "park_reason='', retry_after=NULL WHERE old_root=?",
+            (int(bool(allow_override)), topic_root), idempotent=True)
+        return r.rows_written == 1
+
+    def refresh_topic_closed(self, topic_root, closed):
+        _pos_int("topic_root", topic_root)
+        r = self.client.execute(
+            "UPDATE topics SET closed=? WHERE old_root=?",
+            (int(bool(closed)), topic_root), idempotent=True)
+        return r.rows_written == 1
+
+    def requeue_skipped_media(self, topic_root, old_msg_ids,
+                              media_kind=""):
+        """Skipped service row that now carries media -> pending.
+        Only status='skipped' rows move; done/dead never."""
+        _pos_int("topic_root", topic_root)
+        moved = 0
+        for old in old_msg_ids:
+            _pos_int("old_msg_id", old)
+            r = self.client.execute(
+                "UPDATE uploads SET status='pending', media_kind=?, "
+                "kind=? WHERE topic_root=? AND old_msg_id=? "
+                "AND status='skipped'",
+                (str(media_kind or "")[:32],
+                 str(media_kind or "")[:32], topic_root, old),
+                idempotent=True)
+            moved += r.rows_written
+        return moved
 
     def park_empty_topic(self, topic_root, reason="", now=None):
         _pos_int("topic_root", topic_root)
@@ -2139,7 +2189,8 @@ class TursoLedger:
         now = time.time() if now is None else _finite("now", now)
         return self.client.execute(
             f"SELECT {_TOPIC_COLS} FROM topics t "
-            "WHERE t.closed=1 AND t.skip=0 "
+            "WHERE " + allowed_sql("t.")
+            + " AND t.new_topic_id IS NOT NULL "
             "AND COALESCE(t.status, 'open') != 'quarantined' "
             "AND (t.lease_expires_at IS NULL OR t.lease_expires_at <= ?) "
             "AND (t.retry_after IS NULL OR t.retry_after <= ?) "
@@ -2223,7 +2274,7 @@ class TursoLedger:
                 "(topic_root = ? AND old_msg_id > ?)" for _ in chunk)
             args = tuple(v for pair in chunk for v in pair)
             out.extend(self.client.execute(
-                "SELECT topic_root, old_msg_id, status FROM uploads "
+                "SELECT topic_root, old_msg_id, status, media_kind FROM uploads "
                 f"WHERE {where} ORDER BY topic_root, old_msg_id",
                 args).rows)
         return out
@@ -2238,8 +2289,8 @@ class TursoLedger:
         row = self._one(
             "SELECT COUNT(*) AS n FROM uploads u "
             "JOIN topics t ON t.old_root = u.topic_root "
-            "WHERE t.closed = 1 AND t.skip = 0 "
-            "AND t.new_topic_id IS NOT NULL "
+            "WHERE " + allowed_sql("t.")
+            + " AND t.new_topic_id IS NOT NULL "
             "AND u.status IN ('intent', 'sent_unverified', 'parked', "
             "'pending', 'failed') "
             "AND (u.retry_after IS NULL OR u.retry_after <= ?) "

@@ -49,10 +49,20 @@ class FakeLedger:
 
     # discovery reads (mirror turso_ledger SQL semantics)
     def discovery_topics(self):
+        from gori_fixed.topic_policy import START_ROOTS, is_hard_skip
         rows = self.inner.db.execute(
-            "SELECT topic_root, title, dest_topic_id, closed, allowed,"
-            " top_msg, cursor FROM topics ORDER BY topic_root")
-        return [dict(r) for r in rows]
+            "SELECT topic_root, title, dest_topic_id, closed, skip,"
+            " allow_override, park_reason, top_msg, cursor"
+            " FROM topics ORDER BY topic_root")
+        out = []
+        for r in rows:
+            t = dict(r)
+            t["allowed"] = int(
+                not is_hard_skip(t["topic_root"]) and not t["skip"]
+                and (t["closed"] or t["allow_override"] == 1
+                     or t["topic_root"] in START_ROOTS))
+            out.append(t)
+        return out
 
     def discovery_watermarks(self):
         out = {}
@@ -84,8 +94,8 @@ class FakeLedger:
         now = time.time() if now is None else now
         row = self.inner.db.execute(
             "SELECT COUNT(*) AS n FROM uploads u JOIN topics t"
-            " ON t.topic_root=u.topic_root WHERE t.closed=1"
-            " AND t.allowed=1 AND t.dest_topic_id IS NOT NULL"
+            " ON t.topic_root=u.topic_root WHERE t.skip=0"
+            " AND (t.closed=1 OR t.allow_override=1)"
             " AND u.status IN ('intent','sent_unverified','parked',"
             "'pending','failed')"
             " AND (u.retry_after IS NULL OR u.retry_after<=?)"
@@ -238,11 +248,14 @@ class DailyCycleTest(unittest.TestCase):
         self.assertIn("writes=0", out)
         self.assertNotIn("Renamed Course", out)   # titles never logged
         self.assertNotIn("New Course", out)
-        # Scanned only where new media can exist: mapped 100 above
-        # watermark 102, new 500 above its root. Open 200 / held 300 /
-        # proven-empty 700 are not scanned.
-        self.assertEqual(self.transport.scan_calls,
-                         [(100, 102, 5000), (500, 500, 5000)])
+        # Eligible scans (day-rotated order): mapped 100 above
+        # watermark 102, new 500 above its root; held 300 count-only
+        # above 300; below-watermark audit re-scan of 100 from 100.
+        # Open 200 / proven-empty 700 are not scanned.
+        self.assertEqual(sorted(self.transport.scan_calls),
+                         [(100, 100, 5200), (100, 102, 5000),
+                          (300, 300, 5000), (500, 500, 5000)])
+        self.assertIn('"held_accumulation"', out)
         # pending_before=1 (102); planned mapped new=5 -> projected 6.
         self.assertIn("pending_after=6", gh_out)
         self.assertIn('"new_media": 7', out)      # 5 mapped + 2 new topic
@@ -314,7 +327,10 @@ class DailyCycleTest(unittest.TestCase):
                    for e in report["excluded"]}
         self.assertEqual(reasons, {200: "open", 300: "held_skip"})
 
-    def test_truncated_scan_refuses_apply(self):
+    def test_truncated_scan_isolated_chunk_applies(self):
+        # Bounds isolation (audit 2026-12-27): a truncated topic
+        # contributes its chunk and resumes next cycle; it must not
+        # park the whole cycle or deadlock the watermark.
         transport = FakeTransport(self.transport.topics,
                                   self.transport.messages,
                                   truncated_roots={100})
@@ -322,10 +338,11 @@ class DailyCycleTest(unittest.TestCase):
             apply_mode=True,
             env=self.env(GORI_DISCOVERY_APPLY_CONFIRM="1"),
             transport=transport)
-        self.assertEqual(code, 2, out)
-        self.assertEqual(self.ledger.writes, 0)
-        self.assertEqual(self.pending_ids(100), [102])
-        self.assertIsNone(self.inner.topic(500))
+        self.assertEqual(code, 0, out)
+        self.assertIn('"scan_chunks"', out)
+        self.assertEqual(self.pending_ids(100),
+                         [102, 103, 104, 105, 106, 107])
+        self.assertIsNotNone(self.inner.topic(500))
 
     def test_flood_scan_parks_no_apply(self):
         transport = FakeTransport(self.transport.topics,
@@ -403,17 +420,39 @@ class AdapterSourceTest(unittest.TestCase):
         return SimpleNamespace(**base)
 
     def test_list_source_topics_closed_and_top(self):
+        # Raw GetForumTopics paging only, with server-count proof;
+        # a high-level get_forum_topics must NOT be used for source.
+        import sys
+        import types as _types
+        class Req:
+            def __init__(self, peer=None, offset_date=0, offset_id=0,
+                         offset_topic=0, limit=100):
+                self.peer = peer
+        fake_tl = _types.ModuleType("telethon.tl")
+        fake_tl.functions = SimpleNamespace(
+            messages=SimpleNamespace(GetForumTopicsRequest=Req))
+        fake_pkg = _types.ModuleType("telethon")
+        fake_pkg.tl = fake_tl
+        old = {k: sys.modules.get(k)
+               for k in ("telethon", "telethon.tl")}
+        sys.modules["telethon"] = fake_pkg
+        sys.modules["telethon.tl"] = fake_tl
+        self.addCleanup(lambda: [sys.modules.pop(k, None) if v is None
+                                 else sys.modules.update({k: v})
+                                 for k, v in old.items()])
         class Client:
             async def get_forum_topics(self, chat):
-                assert chat == -100111, chat
-                return [
+                raise AssertionError("high-level source listing used")
+            async def __call__(self, request):
+                assert request.peer == -100111, request.peer
+                return SimpleNamespace(count=3, messages=[], topics=[
                     SimpleNamespace(id=100, title="Course", closed=True,
                                     top_message=107),
                     SimpleNamespace(id=200, title="General",
                                     closed=False, top_message=210),
                     SimpleNamespace(id=500, title="New", closed=True,
                                     top_message=None),
-                ]
+                ])
         transport = self.make_transport(Client())
         try:
             topics = transport.list_source_topics()

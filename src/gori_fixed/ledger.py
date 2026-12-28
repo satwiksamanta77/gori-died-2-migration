@@ -25,6 +25,7 @@ import sqlite3
 import time
 from typing import Iterable, Optional
 
+from .topic_policy import START_ROOTS, is_hard_skip, sqlite_allowed_sql
 from .models import (Claim, FencingError, HeadOfLineError, LeaseLost,
                      SlotClaim,
                      SourceMessage)
@@ -37,6 +38,8 @@ CREATE TABLE IF NOT EXISTS topics (
   dest_title TEXT NOT NULL DEFAULT '',
   closed INTEGER NOT NULL DEFAULT 0,
   allowed INTEGER NOT NULL DEFAULT 0,
+  skip INTEGER NOT NULL DEFAULT 1,
+  allow_override INTEGER,
   cursor INTEGER NOT NULL DEFAULT 0,
   top_msg INTEGER,
   status TEXT NOT NULL DEFAULT 'open',
@@ -171,6 +174,8 @@ class Ledger:
         self.db.executescript(SCHEMA)
         # Additive migration for pre-existing checkpoint DBs (park state).
         for table, col, ddl in (
+                ("topics", "skip", "INTEGER NOT NULL DEFAULT 1"),
+                ("topics", "allow_override", "INTEGER"),
                 ("topics", "park_old_msg_id", "INTEGER"),
                 ("topics", "park_reason", "TEXT NOT NULL DEFAULT ''"),
                 ("topics", "retry_after", "REAL"),
@@ -217,12 +222,14 @@ class Ledger:
         if top_msg is not None:
             _pos_int("top_msg", top_msg)
         self.db.execute(
-            """INSERT INTO topics(topic_root,title,closed,allowed,top_msg)
-               VALUES (?,?,?,?,?)
+            """INSERT INTO topics(topic_root,title,closed,allowed,skip,top_msg)
+               VALUES (?,?,?,?,?,?)
                ON CONFLICT(topic_root) DO UPDATE SET title=excluded.title,
                  closed=excluded.closed, allowed=excluded.allowed,
+                 skip=excluded.skip,
                  top_msg=MAX(COALESCE(topics.top_msg,0), COALESCE(excluded.top_msg,0))""",
-            (topic_root, title, int(closed), int(allowed), top_msg))
+            (topic_root, title, int(closed), int(allowed),
+             0 if allowed else 1, top_msg))
 
     def set_dest_mapping(self, topic_root, dest_topic_id, dest_title="") -> bool:
         """Conditional save: first writer wins; a loser re-reads the winner
@@ -243,7 +250,17 @@ class Ledger:
     def topic(self, topic_root) -> Optional[dict]:
         r = self.db.execute("SELECT * FROM topics WHERE topic_root=?",
                             (topic_root,)).fetchone()
-        return dict(r) if r else None
+        if not r:
+            return None
+        t = dict(r)
+        # allowed is computed (topic_policy), never trusted stored:
+        # hard-skip excluded, skip=0, closed OR allow_override=1 OR
+        # start-listed. Mirrors TursoLedger._TOPIC_COLS.
+        t["allowed"] = int(
+            not is_hard_skip(topic_root) and not t.get("skip")
+            and (t.get("closed") or t.get("allow_override") == 1
+                 or topic_root in START_ROOTS))
+        return t
 
     # -- DB epoch (split-brain guard, audit #18) ---------------------------
     def set_epoch(self, epoch):
@@ -265,8 +282,9 @@ class Ledger:
         _pos_int("topic_root", topic_root)
         if allowed not in (True, False, 0, 1):
             raise ValueError(f"allowed must be bool/0/1, got {allowed!r}")
-        self.db.execute("UPDATE topics SET allowed=? WHERE topic_root=?",
-                        (int(bool(allowed)), topic_root))
+        self.db.execute(
+            "UPDATE topics SET allowed=?, skip=? WHERE topic_root=?",
+            (int(bool(allowed)), 0 if allowed else 1, topic_root))
 
     # -- claim / lease / fencing ------------------------------------------
     def claim(self, topic_root, worker_id, lease_seconds, budget_seconds,
@@ -294,8 +312,9 @@ class Ledger:
                 "(old system: 48min budget > 40min lease, by design broken)")
         now = time.time() if now is None else _finite("now", now)
         t = self.topic(topic_root)
-        if not t or not t["closed"] or not t["allowed"]:
-            return None  # closed topics only; General/open/blah never claimable
+        if not t or not t["allowed"] or not t.get("dest_topic_id"):
+            return None  # policy-allowed + dest-mapped only;
+            # hard-skip/open-unlisted/held/unmapped never claimable
         slot_rows = [dict(r) for r in self.db.execute(
             "SELECT old_msg_id, status, new_msg_id FROM uploads "
             "WHERE topic_root=? AND status IN ('slot','slot_reserved') "
@@ -346,11 +365,13 @@ class Ledger:
         if t["status"] == "quarantined":
             return None
         cur = self.db.execute(
-            """UPDATE topics SET claimed_by=?, fencing_token=fencing_token+1,
-                 lease_expires_at=?, status='claimed'
-               WHERE topic_root=? AND closed=1 AND allowed=1
-                 AND status!='quarantined'
-                 AND (lease_expires_at IS NULL OR lease_expires_at<=?)""",
+            "UPDATE topics SET claimed_by=?, "
+            "fencing_token=fencing_token+1, lease_expires_at=?, "
+            "status='claimed' WHERE topic_root=? AND "
+            + sqlite_allowed_sql()
+            + " AND dest_topic_id IS NOT NULL "
+            "AND status!='quarantined' "
+            "AND (lease_expires_at IS NULL OR lease_expires_at<=?)",
             (worker_id, now + lease_seconds, topic_root, now))
         if cur.rowcount != 1:
             return None
@@ -759,10 +780,15 @@ class Ledger:
                     rows[i:i + MANIFEST_CHUNK])
                 inserted += cur.rowcount
             if inserted:
-                # New work un-parks an empty-topic park.
+                # New work un-parks an empty-topic park, but never
+                # erases the auto_new awaiting-dest marker: that
+                # marker is what keeps the topic scannable (vs an
+                # operator hold) until dest-create + unskip lands.
                 self.db.execute(
                     "UPDATE topics SET park_reason='', retry_after=NULL "
-                    "WHERE topic_root=? AND park_old_msg_id IS NULL",
+                    "WHERE topic_root=? AND park_old_msg_id IS NULL "
+                    "AND park_reason IN ('', 'empty_closed_topic', "
+                    "'auto_empty_topic')",
                     (topic_root,))
             self.db.execute("COMMIT")
         except Exception:
@@ -770,11 +796,13 @@ class Ledger:
         return inserted
 
     def upsert_discovered_topic(self, topic_root, title, closed=True,
-                                held=True, top_msg=None):
-        """Insert a discovered topic HELD (allowed=0) or refresh title/
-        top_msg of a known one. Never flips closed/allowed on an
-        existing topic: allowlist changes are operator decisions.
-        Returns True only when a new topic row was inserted."""
+                                held=True, top_msg=None,
+                                allow_override=0, park_reason=""):
+        """Insert a discovered topic (held=auto-park skip=1 with an
+        auto_* park_reason, or held=False skip=0 empty auto-park) or
+        refresh title/top_msg of a known one. Never flips skip/closed
+        on an existing topic here; unskip/refresh are separate
+        explicit plan actions. True only when a row was inserted."""
         _pos_int("topic_root", topic_root)
         if not isinstance(title, str):
             raise ValueError("title must be str")
@@ -782,8 +810,11 @@ class Ledger:
             _pos_int("top_msg", top_msg)
         cur = self.db.execute(
             "INSERT OR IGNORE INTO topics(topic_root,title,closed,"
-            "allowed,top_msg) VALUES (?,?,?,0,?)",
-            (topic_root, title, int(bool(closed)), top_msg))
+            "allowed,skip,allow_override,park_reason,top_msg) "
+            "VALUES (?,?,?,0,?,?,?,?)",
+            (topic_root, title, int(bool(closed)),
+             1 if held else 0, int(bool(allow_override)),
+             str(park_reason or "")[:500], top_msg))
         if cur.rowcount == 1:
             return True
         self.db.execute(
@@ -793,6 +824,43 @@ class Ledger:
             "WHERE topic_root=?",
             (title, title, top_msg, top_msg, topic_root))
         return False
+
+    def unskip_topic(self, topic_root, allow_override=0):
+        """Start a topic: skip=0, record allow_override, clear park.
+        Refuses hard-skip roots outright."""
+        _pos_int("topic_root", topic_root)
+        if is_hard_skip(topic_root):
+            return False
+        cur = self.db.execute(
+            "UPDATE topics SET skip=0, allowed=1, "
+            "allow_override=CASE WHEN ? THEN 1 ELSE allow_override END, "
+            "park_reason='', retry_after=NULL WHERE topic_root=?",
+            (int(bool(allow_override)), topic_root))
+        return cur.rowcount == 1
+
+    def refresh_topic_closed(self, topic_root, closed):
+        _pos_int("topic_root", topic_root)
+        cur = self.db.execute(
+            "UPDATE topics SET closed=? WHERE topic_root=?",
+            (int(bool(closed)), topic_root))
+        return cur.rowcount == 1
+
+    def requeue_skipped_media(self, topic_root, old_msg_ids,
+                              media_kind=""):
+        """Skipped service row that now carries media -> pending.
+        Only status='skipped' rows move; settled done/dead never."""
+        _pos_int("topic_root", topic_root)
+        moved = 0
+        for old in old_msg_ids:
+            _pos_int("old_msg_id", old)
+            cur = self.db.execute(
+                "UPDATE uploads SET status='pending', media_kind=?, "
+                "kind=? WHERE topic_root=? AND old_msg_id=? "
+                "AND status='skipped'",
+                (str(media_kind or "")[:32],
+                 str(media_kind or "")[:32], topic_root, old))
+            moved += cur.rowcount
+        return moved
 
     def park_empty_topic(self, topic_root, reason="", now=None):
         """Park an empty closed topic so the scheduler stops spinning:

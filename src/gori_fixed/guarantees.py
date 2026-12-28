@@ -81,12 +81,16 @@ def classify_message(raw) -> Classification:
     mk = raw_mk.casefold()
     # Boolean attribute flags (Telethon-style) if no explicit kind.
     if mk in ("", "media"):
-        for flag, name in (("service", "service"), ("is_service", "service"),
-                           ("poll", "poll"), ("sticker", "sticker"),
+        # Media flags win over service: a service+media message must
+        # copy as media, never seal as a skipped service event.
+        # Pure service (no media flag) still classifies service.
+        for flag, name in (("poll", "poll"), ("sticker", "sticker"),
                            ("voice", "voice"), ("animation", "animation"),
                            ("gif", "animation"), ("video", "video"),
                            ("audio", "audio"), ("photo", "photo"),
-                           ("document", "document")):
+                           ("document", "document"),
+                           ("service", "service"),
+                           ("is_service", "service")):
             if raw.get(flag) is True:
                 mk = name
                 break
