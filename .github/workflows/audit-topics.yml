@@ -1,0 +1,51 @@
+# Temporary read-only missing-topics audit. Dispatch only, shard 0
+# exclusive, sends=0 writes=0. Delete/disable after audit.
+name: audit-topics
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type AUDIT-TOPICS"
+        required: true
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: gori2-shard-0
+      cancel-in-progress: false
+    env:
+      GORI_DC_PORT: "443"
+      GORI_REQUIRE_CRYPTG: "1"
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Audit topics + discovery dry plan (read-only)
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_0 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "AUDIT-TOPICS" ] || { echo "confirm required"; exit 1; }
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python audit_topics.py
+          PYTHONPATH=src python -m gori_deploy.cli --shard 0 --discover-live
