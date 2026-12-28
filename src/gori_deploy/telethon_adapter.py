@@ -2590,8 +2590,23 @@ class TelethonTransport:
         extraction and random_id echo behaviour are unproven offline."""
         from telethon.tl import functions  # lazy: telethon may be absent
         client = self._require_client()
-        request = functions.channels.CreateForumTopicRequest(
-            channel=self.dest_chat_id, title=title, random_id=random_id)
+        # Telethon 1.46: messages.CreateForumTopicRequest(peer=...);
+        # channels.* does not exist (live pilot 52274397235 parked all
+        # 14 dest creates). Older shapes used channel=.
+        req_cls = (getattr(functions.messages, "CreateForumTopicRequest",
+                           None)
+                   or getattr(functions.channels,
+                              "CreateForumTopicRequest", None))
+        if req_cls is None:
+            raise AmbiguousSendError(
+                "telethon has no CreateForumTopicRequest")
+        params = inspect.signature(req_cls).parameters
+        kwargs = {"title": title, "random_id": random_id}
+        if "peer" in params:
+            kwargs["peer"] = self.dest_chat_id
+        else:
+            kwargs["channel"] = self.dest_chat_id
+        request = req_cls(**kwargs)
         try:
             return self._call(client, request, phase="send")
         except Exception as exc:

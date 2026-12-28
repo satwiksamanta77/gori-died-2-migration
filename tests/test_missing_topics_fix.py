@@ -561,6 +561,44 @@ class RawPagingProofTest(unittest.TestCase):
             transport.close()
 
 
+class CreateTopicRawTest(unittest.TestCase):
+    def test_messages_create_forum_topic_peer_kwarg(self):
+        # Telethon 1.46 live pilot 52274397235: channels.* missing.
+        import sys
+        import types as _types
+        seen = {}
+
+        class Req:
+            def __init__(self, peer=None, title=None, random_id=None):
+                seen.update(peer=peer, title=title, random_id=random_id)
+        fake_tl = _types.ModuleType("telethon.tl")
+        fake_tl.functions = SimpleNamespace(
+            messages=SimpleNamespace(CreateForumTopicRequest=Req),
+            channels=SimpleNamespace())
+        fake_pkg = _types.ModuleType("telethon")
+        fake_pkg.tl = fake_tl
+        old = {k: sys.modules.get(k) for k in ("telethon", "telethon.tl")}
+        sys.modules["telethon"] = fake_pkg
+        sys.modules["telethon.tl"] = fake_tl
+        self.addCleanup(lambda: [sys.modules.pop(k, None) if v is None
+                                 else sys.modules.update({k: v})
+                                 for k, v in old.items()])
+
+        class Client:
+            async def __call__(self, request):
+                return SimpleNamespace(id=4242)
+        from gori_deploy.telethon_adapter import TelethonTransport
+        transport = TelethonTransport(client=Client(),
+                                      dest_chat_id=-100222)
+        try:
+            result = transport._create_topic_raw("Fresh", 777)
+            self.assertEqual(result.id, 4242)
+            self.assertEqual(seen, {"peer": -100222, "title": "Fresh",
+                                    "random_id": 777})
+        finally:
+            transport.close()
+
+
 class SessionExclusivityTest(unittest.TestCase):
     def test_discovery_workflow_shard0_only(self):
         path = os.path.join(os.path.dirname(__file__), "..", ".github",
