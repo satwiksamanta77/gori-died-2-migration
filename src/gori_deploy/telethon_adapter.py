@@ -2721,7 +2721,15 @@ class TelethonTransport:
             raise SourceScanIncomplete(
                 "source forum-topic paging returned no server count; "
                 "completeness unprovable, refusing the list")
-        if source and server_count != len(topics):
+        # Live 2026-12-28 dry run 52272501802: server count 119,
+        # collected 120 -- Telegram's count excludes the General
+        # topic (id 1) while the topics list includes it. Accept
+        # exactly count, or count+1 when General is present; any
+        # other mismatch still refuses (partial/unprovable list).
+        if source and not (
+                server_count == len(topics)
+                or (server_count + 1 == len(topics)
+                    and any(t[0] == 1 for t in topics))):
             raise SourceScanIncomplete(
                 f"source forum-topic count {server_count} != "
                 f"{len(topics)} collected; refusing a partial list")

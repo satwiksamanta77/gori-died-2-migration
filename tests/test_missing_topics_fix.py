@@ -524,6 +524,30 @@ class RawPagingProofTest(unittest.TestCase):
         finally:
             transport.close()
 
+    def test_general_topic_count_plus_one_ok(self):
+        # Live 2026-12-28: count excludes General (id 1).
+        page = SimpleNamespace(
+            count=2, messages=[],
+            topics=[self.topic(1), self.topic(100), self.topic(200)])
+        transport = self.make([page])
+        try:
+            self.assertEqual(
+                [t["topic_root"] for t in transport.list_source_topics()],
+                [1, 100, 200])
+        finally:
+            transport.close()
+        # count+1 without General still refuses
+        from gori_deploy.telethon_adapter import SourceScanIncomplete
+        page = SimpleNamespace(
+            count=2, messages=[],
+            topics=[self.topic(100), self.topic(200), self.topic(300)])
+        transport = self.make([page])
+        try:
+            with self.assertRaises(SourceScanIncomplete):
+                transport.list_source_topics()
+        finally:
+            transport.close()
+
     def test_exact_count_ok(self):
         page = SimpleNamespace(
             count=2, messages=[],
