@@ -192,3 +192,15 @@ turso/rollback.sql + turso/lane_c_rollback.sql.
 - Discovery scope beyond pilot 200 / twice-daily; any migrate schedule.
 - Session rotation / further deletions: owner approval first,
   list exactly what goes before deleting.
+
+## Missing-topics fix (2026-12-28, live)
+- Hard-skip ONLY 1,37758,37761,93448,105647,141377 (topic_policy.py).
+  Start-14 dest-created 123430-123443, allowed+mapped, audit rows 14.
+  141767 = "Parmar mains re-uploaded". Volume 6775 media/628.5GB;
+  pending 6472 at automation re-enable (discovery+migrate active,
+  CF cron 30 2,14 UTC, wave pilot 200). Do not fake-complete backfill.
+- Live bugs fixed: Telegram topic count excludes General (count+1 ok
+  only with id 1 present); dest-create is
+  messages.CreateForumTopicRequest(peer=) in Telethon 1.46.
+- Admin Start: POST /api/admin/topics/start, gate
+  ADMIN_TOPIC_START_ENABLED=1, audit table admin_topic_audit.

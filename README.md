@@ -5,9 +5,17 @@ into the private destination group **My courses**, one file at a time,
 in order, captions preserved. State lives in Turso; the site
 (ssccourses) reads the same ledger and streams from the InstaBox box.
 
-> **Status (2026-12-27): append complete, discovery automation is the
-> ongoing path, single Dibakar box.** Ledger: **done 68,298 / dead 2 /
-> skipped 7,162 / pending 0**, catalog 36,362/97. The Prasan
+> **Status (2026-12-28): missing-topics fix live, automation re-enabled.**
+> User decision: hard-skip ONLY 1, 37758, 37761, 93448, 105647, 141377;
+> start 14 (120116, 120122, 124552, 125300, 129396, 130231, 132517,
+> 133409, 138930, 139798, 141258, 141767 "Parmar mains re-uploaded",
+> 141378, 141379) — all dest-created (123430–123443), allowed, audit 14.
+> Dry-run volume: 6,775 media / 628.5 GB (125300 alone 476.6 GB), so
+> backfill runs in bounded waves: ledger **done 68,571 / dead 2 /
+> skipped 7,192 / pending 6,472** at re-enable, dup 0, catalog
+> 36,363/98. Discovery+migrate active, CF cron `30 2,14 * * *` UTC,
+> wave pilot 200/cycle. Admin topic Start gate ON (audit-first).
+> Report: fixed-system/docs/MISSING-TOPICS-FIX-2026-12-27.md. The Prasan
 > `gori-scan` machine was retired and deleted 2026-12-27 (account kept)
 > after a 783-file hash-verified backup; everything box-side runs on
 > the single Dibakar `gori-watch` box (bot-only hard gate, scan-tools
