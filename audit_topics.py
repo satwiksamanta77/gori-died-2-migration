@@ -30,10 +30,10 @@ try:
             reason = "held_skip"
         elif not row.get("closed"):
             reason = "ledger_not_closed"
-        if reason:
+        if reason in ("new_closed","held_skip"):
             try:
                 res = transport.iter_source_topic_messages(
-                    root, min_id=root, limit=10000)
+                    root, min_id=root, limit=200)
                 msgs = res["messages"]
                 kinds = {}
                 for m in msgs:
