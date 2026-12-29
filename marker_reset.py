@@ -155,7 +155,12 @@ async def do_delete(scope):
                 cap = m.message or ""
                 problems = []
                 if topic_of(m) != r[1]: problems.append(f"topic {topic_of(m)}!={r[1]}")
-                if getattr(m, "sender_id", None) != me.id: problems.append("author_mismatch")
+                if getattr(m, "sender_id", None) != me.id:
+                    problems.append("author_mismatch")
+                    log(event="author_diag", id=r[0],
+                        sender_hash=sha16(str(getattr(m,"sender_id",None))),
+                        me_hash=sha16(str(me.id)), out=bool(getattr(m,"out",False)),
+                        from_type=type(getattr(m,"from_id",None)).__name__)
                 if not MARKER_RE.search(cap): problems.append("no_marker")
                 if sha16(cap) != r[7]: problems.append("cap_hash_changed")
                 if problems:
