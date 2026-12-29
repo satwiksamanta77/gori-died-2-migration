@@ -735,7 +735,10 @@ class Heartbeat(threading.Thread):
             # Cap lease expiry at deadline + 15m grace: a killed
             # runner must not leave the topic unclaimable for the
             # full lease (345m in backfill mode) after death.
-            renew = self.lease_seconds
+            # Renew to at most 30m ahead: heartbeat every 60s keeps
+            # it alive; a dead runner frees the topic in <=30m,
+            # not after the full 345m lease.
+            renew = min(self.lease_seconds, 1800.0)
             if self.deadline is not None:
                 renew = min(renew, max(
                     120.0, self.deadline - time.time() + 900.0))

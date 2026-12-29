@@ -556,7 +556,7 @@ class Engine:
                 or not t["lease_expires_at"] or t["lease_expires_at"] <= now):
             raise LeaseLost(f"lease lost topic={claim.topic_root} token={claim.fencing_token}")
         if t["lease_expires_at"] - now < self.cfg.lease_seconds / 2:
-            if not self.ledger.heartbeat(claim, self.cfg.lease_seconds, now=now):
+            if not self.ledger.heartbeat(claim, min(self.cfg.lease_seconds, 1800.0), now=now):
                 raise LeaseLost(f"lease lost topic={claim.topic_root} token={claim.fencing_token}")
 
     # -- park / completeness helpers --------------------------------------
