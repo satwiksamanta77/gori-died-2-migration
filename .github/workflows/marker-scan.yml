@@ -1,0 +1,70 @@
+# TEMPORARY read-only marker scan (2026-12-28 caption bug, Phase 2).
+# Dispatch-only, typed confirm, ONE job on shard 2 session only
+# (concurrency gori2-shard-2, cancel-in-progress false: queues behind
+# any live shard-2 job, never shares the session). No Turso secret,
+# no bot token in this job. Sends/deletes/writes/edits = 0 by
+# construction + grep guard. Artifact = ids/hashes/counts only,
+# no caption text. Workflow+script removed after artifact saved.
+name: marker-scan
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type MARKER-SCAN-DEST or MARKER-SCAN-SOURCE"
+        type: string
+        default: ""
+        required: true
+      source_ids:
+        description: "Source mode only: comma-separated source msg ids (read-only fetch, hash output)"
+        type: string
+        default: ""
+        required: false
+permissions:
+  contents: read
+jobs:
+  marker-scan:
+    name: marker scan read-only (shard 2)
+    if: ${{ inputs.confirm == 'MARKER-SCAN-DEST' || inputs.confirm == 'MARKER-SCAN-SOURCE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: gori2-shard-2
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: forbidden-call guard (read-only proof)
+        run: |
+          if grep -nE 'send_message|send_file|delete_messages|edit_message|upload_file|forward_messages|create_forum|pin_message|send_read_acknowledge' marker_scan.py; then
+            echo "::error::mutating call found in marker_scan.py"; exit 1
+          fi
+          echo "guard ok: no mutating Telegram call in marker_scan.py"
+      - name: marker scan (read-only, shard 2 session only)
+        env:
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION_2 }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          GORI_MARKER_SCAN_CONFIRM: MARKER-SCAN-READONLY
+          MARKER_SCAN_MODE: ${{ inputs.confirm == 'MARKER-SCAN-SOURCE' && 'source' || 'dest' }}
+          SOURCE_IDS: ${{ inputs.source_ids }}
+        run: |
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python marker_scan.py
+      - name: upload scan artifact (ids/hashes/counts only)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: marker-scan-${{ github.run_id }}
+          path: marker-scan-out/
+          retention-days: 7
+          if-no-files-found: warn
