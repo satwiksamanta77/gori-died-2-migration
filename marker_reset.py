@@ -9,7 +9,7 @@ Modes:
   clean --shard 0|2  clean-edit captions exact/blank in place:
     shard0: dead placeholder 122637; shard2: dead 122648 + skip-6
     122649-122652 (blank). Source caption fetched live, hash-checked
-    against plan, edit parse_mode=(), re-fetch verify exact.
+    against plan, edit parse_mode=None, re-fetch verify exact.
   verify --ids ... / --topic dest --root root
     read-only: targeted ids marker scan + dest topic tail captions
     vs source exact (hashes only in output).
@@ -219,7 +219,7 @@ async def do_clean(shard):
                 raise RuntimeError(f"source caption hash changed for {tid}")
             if (dm.message or "") != exact:
                 await flood_retry(
-                    lambda: client.edit_message(dest, tid, text=exact, parse_mode=()),
+                    lambda: client.edit_message(dest, tid, text=exact, parse_mode=None),
                     "edit")
             after = (await get_msgs(client, dest, [tid])).get(tid)
             ok = after is not None and (after.message or "") == exact \
@@ -302,7 +302,7 @@ async def do_diag(dest_id, src_id):
             dest_out=bool(getattr(dm,"out",False)) if dm else None)
         # try clean edit and report error type only
         try:
-            await client.edit_message(dest,dest_id,text=sc,parse_mode=())
+            await client.edit_message(dest,dest_id,text=sc,parse_mode=None)
             log(event="diag_edit",ok=True)
         except Exception as e:
             log(event="diag_edit",ok=False,error=type(e).__name__,msg=str(e)[:200])

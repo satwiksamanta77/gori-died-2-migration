@@ -322,7 +322,7 @@ class AdapterExactCaptionTest(unittest.TestCase):
         transport.send(20, msg, msg.exact_caption())
         (record,) = client.sent_files
         self.assertEqual(record["caption"], "Pronoun_lec_7")
-        self.assertEqual(record["parse_mode"], ())
+        self.assertIsNone(record["parse_mode"])  # () = Telethon default markdown, None = off
 
     def test_edit_caption_to_blank_and_exact(self):
         from test_telethon_adapter import raw_msg

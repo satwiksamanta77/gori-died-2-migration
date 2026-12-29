@@ -38,7 +38,7 @@ permissions:
 jobs:
   shard0:
     name: marker reset shard 0
-    if: ${{ inputs.confirm == 'MARKER-RESET-2026-12-28' && (inputs.mode == 'delete-pilot' || inputs.mode == 'delete-rest' || inputs.mode == 'clean') }}
+    if: ${{ inputs.confirm == 'MARKER-RESET-2026-12-28' && (inputs.mode == 'delete-pilot' || inputs.mode == 'delete-rest' || inputs.mode == 'clean' || inputs.mode == 'diag0') }}
     runs-on: ubuntu-latest
     timeout-minutes: 55
     concurrency:
@@ -46,6 +46,8 @@ jobs:
       cancel-in-progress: false
     env:
       MODE_RAW: ${{ inputs.mode }}
+      DEST_TOPIC_RAW: ${{ inputs.dest_topic }}
+      ROOT_RAW: ${{ inputs.root }}
       EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
       GORI_MARKER_RESET_CONFIRM: MARKER-RESET-2026-12-28
     steps:
@@ -75,6 +77,9 @@ jobs:
             delete-pilot) python marker_reset.py delete --scope pilot ;;
             delete-rest) python marker_reset.py delete --scope rest ;;
             clean) python marker_reset.py clean --shard 0 ;;
+            diag0)
+              [[ "$DEST_TOPIC_RAW" =~ ^[0-9]+$ && "$ROOT_RAW" =~ ^[0-9]+$ ]] || { echo "::error::numeric"; exit 1; }
+              python marker_reset.py diag --dest-topic "$DEST_TOPIC_RAW" --root "$ROOT_RAW" ;;
             *) echo "::error::bad mode"; exit 1 ;;
           esac
       - if: always()

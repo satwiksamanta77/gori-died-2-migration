@@ -1794,7 +1794,7 @@ class TelethonTransport:
         via Telethon's own utils.get_attributes/is_image, mirroring
         _file_to_media), so any failure may safely fall back to
         send_file. Caption is plain text: send_file's default
-        parse_mode=() also sends it unparsed, entities=None."""
+        raw request sends it unparsed, entities=None."""
         from telethon import utils
         from telethon.tl import functions, types
         client = self.client
@@ -1848,11 +1848,12 @@ class TelethonTransport:
         force_dc_port(client, self.dc_port)       # re-assert before upload/copy
         single = not isinstance(files, (list, tuple))
         random_id = msgs[0].random_id if msgs else 0
-        # parse_mode=(): caption is EXACT original text. Telethon's
-        # default markdown parsing eats underscores/asterisks in
+        # parse_mode=None DISABLES Telethon markdown (parse_mode=()
+        # means use client default = markdown; live pilot 2026-12-29
+        # mangled 2219->2215 chars). Default parsing eats underscores in
         # captions like Pronoun_lec_7, mangling the final caption.
         kwargs = {"caption": captions, "reply_to": dest_topic_id,
-                  "parse_mode": (),
+                  "parse_mode": None,
                   "attributes": attributes, "random_id": random_id,
                   "force_document": bool(msgs) and all(
                       m.media_kind == "document" for m in msgs)}
@@ -1906,7 +1907,7 @@ class TelethonTransport:
     def _send_text_once(self, dest_topic_id, text, msg=None):
         client = self._require_client()
         force_dc_port(client, self.dc_port)
-        kwargs = {"reply_to": dest_topic_id, "parse_mode": ()}
+        kwargs = {"reply_to": dest_topic_id, "parse_mode": None}
         if msg is not None:
             kwargs["random_id"] = msg.random_id
         raw_hook = getattr(client, "send_message_raw", None)
@@ -2367,7 +2368,7 @@ class TelethonTransport:
                          else prep["path"]),
                 "attributes": self._attributes_for(msg),
                 "force_document": msg.media_kind == "document",
-                "parse_mode": (),
+                "parse_mode": None,
             }
             if prep["thumb"] is not None:
                 kwargs["thumb"] = prep["thumb"]
@@ -2419,7 +2420,7 @@ class TelethonTransport:
                 "client has no edit_message; caption clean unavailable",
                 meta={"phase": "edit_caption"})
         force_dc_port(client, self.dc_port)
-        kwargs = {"text": caption, "parse_mode": ()}
+        kwargs = {"text": caption, "parse_mode": None}
         try:
             result = self._call(
                 edit, self.dest_chat_id, new_msg_id, phase="send",
