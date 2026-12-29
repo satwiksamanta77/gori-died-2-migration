@@ -88,7 +88,7 @@ jobs:
   shard2:
     name: marker reset shard 2 (clean/verify)
     needs: shard0
-    if: ${{ always() && inputs.confirm == 'MARKER-RESET-2026-12-28' && (inputs.mode == 'clean' || inputs.mode == 'verify-ids' || inputs.mode == 'verify-topic') && (needs.shard0.result == 'success' || needs.shard0.result == 'skipped') }}
+    if: ${{ always() && inputs.confirm == 'MARKER-RESET-2026-12-28' && (inputs.mode == 'clean' || inputs.mode == 'verify-ids' || inputs.mode == 'verify-topic' || inputs.mode == 'diag') && (needs.shard0.result == 'success' || needs.shard0.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -129,6 +129,9 @@ jobs:
             verify-ids)
               [[ "$IDS_RAW" =~ ^[0-9,]+$ ]] || { echo "::error::ids numeric"; exit 1; }
               python marker_reset.py verify --ids "$IDS_RAW" ;;
+            diag)
+              [[ "$DEST_TOPIC_RAW" =~ ^[0-9]+$ && "$ROOT_RAW" =~ ^[0-9]+$ ]] || { echo "::error::numeric"; exit 1; }
+              python marker_reset.py diag --dest-topic "$DEST_TOPIC_RAW" --root "$ROOT_RAW" ;;
             verify-topic)
               [[ "$DEST_TOPIC_RAW" =~ ^[0-9]+$ && "$ROOT_RAW" =~ ^[0-9]+$ ]] || { echo "::error::numeric"; exit 1; }
               python marker_reset.py verify --dest-topic "$DEST_TOPIC_RAW" --root "$ROOT_RAW" ;;

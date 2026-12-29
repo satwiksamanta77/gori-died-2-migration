@@ -277,6 +277,43 @@ async def do_verify(ids, dest_topic, root):
         await client.disconnect()
 
 
+
+async def do_diag(dest_id, src_id):
+    client = await connect()
+    dest=int(os.environ["NEW_CHAT_ID"]); src=int(os.environ["OLD_CHAT_ID"])
+    try:
+        dm=(await get_msgs(client,dest,[dest_id])).get(dest_id)
+        sm=(await get_msgs(client,src,[src_id])).get(src_id)
+        dc=dm.message or "" if dm else None
+        sc=sm.message or "" if sm else None
+        diff=None
+        if dc is not None and sc is not None:
+            for i,(a,b) in enumerate(zip(dc,sc)):
+                if a!=b: diff=i; break
+            else: diff=min(len(dc),len(sc)) if len(dc)!=len(sc) else None
+        log(event="diag",dest_id=dest_id,src_id=src_id,
+            dest_len=len(dc) if dc is not None else None,
+            src_len=len(sc) if sc is not None else None,
+            dest_hash=sha16(dc or ""),src_hash=sha16(sc or ""),
+            first_diff=diff,
+            dest_entities=[type(e).__name__ for e in (getattr(dm,"entities",None) or [])][:20],
+            src_entities=[type(e).__name__ for e in (getattr(sm,"entities",None) or [])][:20],
+            dest_topic=topic_of(dm) if dm else None,
+            dest_out=bool(getattr(dm,"out",False)) if dm else None)
+        # try clean edit and report error type only
+        try:
+            await client.edit_message(dest,dest_id,text=sc,parse_mode=())
+            log(event="diag_edit",ok=True)
+        except Exception as e:
+            log(event="diag_edit",ok=False,error=type(e).__name__,msg=str(e)[:200])
+        after=(await get_msgs(client,dest,[dest_id])).get(dest_id)
+        ac=after.message or "" if after else None
+        log(event="diag_after",len=len(ac) if ac is not None else None,
+            hash=sha16(ac or ""),exact=(ac==sc))
+    finally:
+        await client.disconnect()
+    return 0
+
 def do_backup():
     """Export all non-FTS tables to backup/ (workflow encrypts it)."""
     import datetime
@@ -317,7 +354,7 @@ def do_backup():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["delete", "clean", "verify", "backup"])
+    ap.add_argument("mode", choices=["delete", "clean", "verify", "backup", "diag"])
     ap.add_argument("--scope", default="rest")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--ids", default="")
@@ -326,6 +363,8 @@ def main():
     a = ap.parse_args()
     if os.environ.get("GORI_MARKER_RESET_CONFIRM") != "MARKER-RESET-2026-12-28":
         print("confirm env missing"); return 4
+    if a.mode == "diag":
+        return asyncio.run(do_diag(a.dest_topic, a.root))
     if a.mode == "backup":
         return do_backup()
     if a.mode == "delete":
