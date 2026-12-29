@@ -69,7 +69,7 @@ async def get_msgs(client, chat, ids):
 
 def turso():
     from gori_deploy.turso_ledger import TursoClient
-    return TursoClient.from_env(os.environ)
+    return TursoClient()
 
 def reset_slice(client_db, rows):
     """rows: plan rows verified gone. One txn, epoch asserted."""
