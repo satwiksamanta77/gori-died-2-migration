@@ -28,6 +28,11 @@ on:
         type: string
         default: "0"
         required: false
+      shard:
+        description: "delete-slot editor shard 1-4"
+        type: string
+        default: "1"
+        required: false
       pubkey_b64:
         description: "backup mode: base64 RSA public key PEM (public, not secret)"
         type: string
@@ -195,3 +200,47 @@ jobs:
             backup.tgz.enc
             session.key.enc
           if-no-files-found: error
+
+  slot:
+    name: marker delete slot shard
+    if: ${{ inputs.confirm == 'MARKER-RESET-2026-12-28' && inputs.mode == 'delete-slot' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: gori2-shard-${{ inputs.shard }}
+      cancel-in-progress: false
+    env:
+      SHARD_RAW: ${{ inputs.shard }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_MARKER_RESET_CONFIRM: MARKER-RESET-2026-12-28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: delete slot rows by editor shard
+        env:
+          TELEGRAM_SESSION: ${{ secrets[format('TELEGRAM_SESSION_{0}', inputs.shard)] }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          [[ "$SHARD_RAW" =~ ^[1-4]$ ]] || { echo "::error::shard 1-4"; exit 1; }
+          python marker_reset.py delete --scope "slot$SHARD_RAW"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: marker-reset-slot-${{ github.run_id }}
+          path: marker_reset_checkpoint.json
+          if-no-files-found: ignore

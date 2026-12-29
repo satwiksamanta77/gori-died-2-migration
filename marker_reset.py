@@ -131,7 +131,10 @@ def reset_slice(client_db, rows):
 async def do_delete(scope):
     rows = [r for r in PLAN if (r[4] == "done" and r[2] not in SKIP_ROOTS)
             or r[0] == ORPHAN]
-    if scope == "pilot":
+    if scope.startswith("slot"):
+        shard=int(scope[4:])
+        rows=[r for r in rows if r[6]==shard]
+    elif scope == "pilot":
         rows = [r for r in rows if r[2] == 139798]
     elif scope == "rest":
         rows = [r for r in rows if r[2] != 139798]
