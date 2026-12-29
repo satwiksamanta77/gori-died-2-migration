@@ -167,9 +167,11 @@ class FakeClient:
 
     async def send_file(self, entity, file, caption=None, reply_to=None,
                         attributes=None, thumb=None, random_id=None,
-                        force_document=None, mime_type=None, file_name=None):
+                        force_document=None, mime_type=None, file_name=None,
+                        parse_mode=None):
         files = file if isinstance(file, list) else [file]
         record = {"entity": entity, "file": file, "caption": caption,
+                  "parse_mode": parse_mode,
                   "reply_to": reply_to, "attributes": attributes,
                   "thumb": thumb, "random_id": random_id,
                   "force_document": force_document, "mime_type": mime_type,
@@ -197,9 +199,11 @@ class FakeClient:
             out.append(SimpleNamespace(id=self.next_id))
         return out if isinstance(file, list) else out[0]
 
-    async def send_message(self, entity, text, reply_to=None, random_id=None):
+    async def send_message(self, entity, text, reply_to=None, random_id=None,
+                           parse_mode=None):
         self.sent_messages.append({"entity": entity, "text": text,
                                    "reply_to": reply_to,
+                                   "parse_mode": parse_mode,
                                    "random_id": random_id})
         if self.send_behaviour == "flood":
             raise FloodWaitErrorFake(7)
@@ -228,6 +232,9 @@ class FakeClient:
             raise FloodWaitErrorFake(30)
         if self.edit_behaviour == "unknown":
             raise RuntimeError("socket exploded mid-edit")
+        for d in self.dest_msgs:
+            if d.id == message and text is not None:
+                d.message = text
         return SimpleNamespace(id=message)
 
     async def delete_messages(self, entity, ids):
@@ -337,8 +344,8 @@ class TestClassify(AdapterTestCase):
         self.assertEqual(
             (src.file_name, src.size, src.duration, src.width, src.height,
              src.mime, src.grouped_id, src.content_id, src.caption),
-            ("lec.mp4", 11, 60, 1280, 720, "video/mp4", 555, "987654",
-             "Lecture"))
+            ("lec.mp4", 11, 60, 1280, 720, "video/mp4", 555, "",
+             "Lecture"))  # doc id is per-upload, not content_id
 
 
 class TestDcPort(AdapterTestCase):
@@ -406,7 +413,7 @@ class TestSend(AdapterTestCase):
         self.assertGreater(new_id, 9000)
         (record,) = self.client.sent_messages
         self.assertEqual(record["reply_to"], 20)
-        self.assertIn("[gori:v1:", record["text"])
+        self.assertEqual(record["text"], "hello class")  # exact, no marker
         self.assertEqual(record["random_id"], msg.random_id)
 
     def test_floodwait_mapping(self):
@@ -581,7 +588,9 @@ class TestAllowlistSearchDeleteTopics(AdapterTestCase):
 
     def seed_dest(self):
         msg = video_source()
-        marked = raw_msg(500, msg.caption_with_marker(True), reply_top=20,
+        # Legacy marker-bearing copy (old code): search must still find it
+        # so verify can adopt + clean it, never duplicate beside it.
+        marked = raw_msg(500, msg.caption + "\n" + msg.marker, reply_top=20,
                          document=video_raw().document,
                          file=video_raw().file)
         other = raw_msg(501, "unrelated", reply_top=20)
@@ -596,7 +605,7 @@ class TestAllowlistSearchDeleteTopics(AdapterTestCase):
         self.assertEqual([d.new_msg_id for d in dest], [500, 501])
         self.assertEqual(dest[0].fingerprint, msg.fingerprint)
         self.assertEqual(dest[0].author_id, 4242)
-        self.assertEqual(dest[0].content_id, "987654")
+        self.assertEqual(dest[0].content_id, "")  # per-upload doc id ignored
 
     def test_search_dest_by_marker(self):
         transport = self.make()

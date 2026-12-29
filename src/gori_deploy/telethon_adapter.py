@@ -550,9 +550,12 @@ def extract_message_fields(msg) -> dict:
     cls = classify_message(raw)
 
     content_id = ""
+    # ONLY a true file_unique_id is content identity. Document/photo
+    # `id` is assigned per upload: a re-uploaded copy gets a NEW id,
+    # so treating it as content_id made verify/adopt reject every
+    # real re-upload (identity mismatch) and risk duplicate resends.
     for cand in (_get(msg, "file_unique_id"), _get(fileinfo, "file_unique_id"),
-                 _get(doc, "file_unique_id"), _get(doc, "id"),
-                 _get(photo, "id")):
+                 _get(doc, "file_unique_id")):
         if cand is not None and str(cand):
             content_id = str(cand)[:256]
             break
@@ -1845,7 +1848,11 @@ class TelethonTransport:
         force_dc_port(client, self.dc_port)       # re-assert before upload/copy
         single = not isinstance(files, (list, tuple))
         random_id = msgs[0].random_id if msgs else 0
+        # parse_mode=(): caption is EXACT original text. Telethon's
+        # default markdown parsing eats underscores/asterisks in
+        # captions like Pronoun_lec_7, mangling the final caption.
         kwargs = {"caption": captions, "reply_to": dest_topic_id,
+                  "parse_mode": (),
                   "attributes": attributes, "random_id": random_id,
                   "force_document": bool(msgs) and all(
                       m.media_kind == "document" for m in msgs)}
@@ -1885,10 +1892,13 @@ class TelethonTransport:
         try:
             if callable(raw_hook):
                 result = self._call(raw_hook, self.dest_chat_id, files,
-                                    phase="send", **kwargs)
+                                    phase="send",
+                                    **_supported_kwargs(raw_hook, kwargs))
             else:
-                result = self._call(client.send_file, self.dest_chat_id,
-                                    files, phase="send", **kwargs)
+                result = self._call(
+                    client.send_file, self.dest_chat_id, files,
+                    phase="send",
+                    **_supported_kwargs(client.send_file, kwargs))
         except Exception as exc:
             raise _map_send_error(exc, phase="send_file") from None
         return _ids_from_result(result)
@@ -1896,17 +1906,20 @@ class TelethonTransport:
     def _send_text_once(self, dest_topic_id, text, msg=None):
         client = self._require_client()
         force_dc_port(client, self.dc_port)
-        kwargs = {"reply_to": dest_topic_id}
+        kwargs = {"reply_to": dest_topic_id, "parse_mode": ()}
         if msg is not None:
             kwargs["random_id"] = msg.random_id
         raw_hook = getattr(client, "send_message_raw", None)
         try:
             if callable(raw_hook):
                 result = self._call(raw_hook, self.dest_chat_id, text,
-                                    phase="send", **kwargs)
+                                    phase="send",
+                                    **_supported_kwargs(raw_hook, kwargs))
             else:
-                result = self._call(client.send_message, self.dest_chat_id,
-                                    text, phase="send", **kwargs)
+                result = self._call(
+                    client.send_message, self.dest_chat_id, text,
+                    phase="send",
+                    **_supported_kwargs(client.send_message, kwargs))
         except Exception as exc:
             raise _map_send_error(exc, phase="send_message") from None
         ids = _ids_from_result(result)
@@ -2384,6 +2397,43 @@ class TelethonTransport:
             self._finalize_on_error(msg, exc)
             raise exc
         self._finalize_timing(msg, "edited")
+        return new_msg_id
+
+    def edit_caption(self, dest_topic_id, new_msg_id, caption: str) -> int:
+        """Edit ONLY the caption/text of an existing dest post to the
+        exact original caption (blank clears it). Used to clean
+        legacy/temporary marker captions in place: same post, no
+        duplicate, no media re-upload. Author rule applies (editor
+        must be the poster); failures map like edit_placeholder so
+        the engine parks and retries the clean, never resends."""
+        self._check_dest_allowed(dest_topic_id)
+        if isinstance(new_msg_id, bool) \
+                or not isinstance(new_msg_id, int) or new_msg_id <= 0:
+            raise DefiniteSendError(
+                f"edit_caption bad new_msg_id {new_msg_id!r}",
+                meta={"phase": "edit_caption"})
+        client = self._require_client()
+        edit = getattr(client, "edit_message", None)
+        if not callable(edit):
+            raise DefiniteSendError(
+                "client has no edit_message; caption clean unavailable",
+                meta={"phase": "edit_caption"})
+        force_dc_port(client, self.dc_port)
+        kwargs = {"text": caption, "parse_mode": ()}
+        try:
+            result = self._call(
+                edit, self.dest_chat_id, new_msg_id, phase="send",
+                **_supported_kwargs(edit, kwargs))
+        except Exception as exc:
+            # MESSAGE_NOT_MODIFIED = caption already exact: success.
+            if "messagenotmodified" in str(exc).lower().replace("_", ""):
+                return new_msg_id
+            raise _map_send_error(exc, phase="edit_caption") from None
+        ids = _ids_from_result(result)
+        if ids and ids[0] != new_msg_id:
+            raise AmbiguousSendError(
+                f"caption edit returned id {ids[0]} != {new_msg_id}; "
+                "verify before any retry")
         return new_msg_id
 
     # ---------------------------------------------------------------- bot copy

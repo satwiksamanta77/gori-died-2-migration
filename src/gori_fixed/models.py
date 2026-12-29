@@ -253,22 +253,32 @@ class SourceMessage:
         # requires fingerprint equality + content_id/author checks.
         return f"[gori:v1:{self.idempotency_key[:16]}]"
 
-    def caption_with_marker(self, enabled: bool) -> str:
+    def exact_caption(self) -> str:
+        """Final dest caption: EXACTLY the original source caption,
+        blank when the source had none. No visible marker is ever
+        appended (user requirement 2026-12-28: marker-only captions
+        on captionless files, and marker suffixes on captioned ones,
+        are both wrong). Identity/adoption is fingerprint-based
+        (name+size+caption+kind-group) plus ledger intent state;
+        legacy marker copies are recognised on verify and edited
+        clean before they are ledgered done. A source caption that
+        itself carries this message's legacy marker (re-copy of an
+        already-migrated post) has that token removed so the final
+        post never shows it. Truncation only above the Telegram
+        limit (media 1024 / text 4096), which a real source caption
+        cannot exceed."""
         limit = TEXT_LIMIT if self.kind == "text" else CAPTION_LIMIT
-        if not enabled:
-            return self.caption[:limit]
-        suffix = "\n" + self.marker
-        if self.marker in self.caption:
-            if len(self.caption) <= limit:
-                return self.caption
-            # Own marker already present but beyond the limit: truncating
-            # blindly would cut the marker off (verify/adopt then fails
-            # and the file re-uploads). Rebuild with marker preserved.
-            body = self.caption.replace(self.marker, "").rstrip()
-            return body[: max(0, limit - len(suffix))].rstrip() + suffix
-        # Truncate caption, never marker: over-limit caption = definite
-        # failure every wave, parked head re-attempted by the timer.
-        return self.caption[: max(0, limit - len(suffix))].rstrip() + suffix
+        caption = self.caption
+        if self.marker in caption:
+            caption = caption.replace("\n" + self.marker, "")
+            caption = caption.replace(self.marker, "")
+            caption = caption.rstrip("\n")
+        return caption[:limit]
+
+    def caption_with_marker(self, enabled: bool = False) -> str:
+        """Deprecated alias: markers are no longer appended to final
+        captions regardless of `enabled`; returns exact_caption()."""
+        return self.exact_caption()
 
     def send_attributes(self) -> dict:
         """Adapter MUST re-attach these; dropping duration/width/height/mime

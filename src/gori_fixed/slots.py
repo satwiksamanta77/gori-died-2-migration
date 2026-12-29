@@ -89,7 +89,8 @@ from dataclasses import dataclass, field
 
 from .models import (CAPTION_LIMIT, UPLOAD_CEILING_BYTES,
                      AmbiguousSendError, DefiniteSendError,
-                     FloodWaitError, LeaseLost, normalize_name)
+                     FloodWaitError, LeaseLost, normalize_name,
+                     strip_marker)
 
 SLOT_ELIGIBLE_MEDIA_KINDS = ("video", "document", "audio",
                              "animation", "")
@@ -199,7 +200,8 @@ def verify_placeholder(dest, msg, dest_topic_id) -> str:
 
 def verify_edited(dest, msg, dest_topic_id) -> str:
     """'' if dest is exactly the real copy of msg, else reason.
-    Size + fingerprint (name/size/caption/kind-group) + marker +
+    Size + fingerprint (name/size/caption/kind-group) + EXACT
+    caption (original or blank, never a visible marker) +
     duration: fingerprint deliberately excludes duration, so a
     duration-lost document edit must be caught here, not ledgered."""
     if dest is None:
@@ -215,8 +217,9 @@ def verify_edited(dest, msg, dest_topic_id) -> str:
     if msg.size and dest.size != msg.size:
         return (f"edited size {dest.size} != source {msg.size} "
                 f"(truncated/mismatched upload)")
-    if dest.marker_key_prefix != msg.idempotency_key[:16]:
-        return f"edited {dest.new_msg_id} marker missing/mismatch"
+    if dest.caption != msg.exact_caption():
+        return (f"edited {dest.new_msg_id} caption is not exact "
+                "original/blank (marker or mangled caption)")
     if normalize_name(dest.file_name) != normalize_name(msg.file_name):
         return f"edited file_name {dest.file_name!r} != source"
     if msg.duration and not dest.duration:
@@ -241,7 +244,7 @@ class SlotConfig:
     flood_max_waits: int = 10      # waits per create/edit, ALL phases
     verify_flood_cap_s: float = 300.0  # verify/search bucket cap
     poll_s: float = 5.0            # creation-turn / barrier polling
-    marker_enabled: bool = True
+    marker_enabled: bool = False  # DEPRECATED/ignored: exact/blank final captions
 
     def __post_init__(self):
         if isinstance(self.shard_count, bool) or not (
@@ -520,6 +523,31 @@ class SlotEngine:
             self.ledger.settle_slot_done(
                 slot_claim, msg, new_id, now=self.clock())
             return "adopted"
+        if (dest is not None
+                and dest.fingerprint == msg.fingerprint
+                and dest.caption != msg.exact_caption()
+                and strip_marker(dest.caption)
+                == strip_marker(msg.exact_caption())):
+            # Edit landed under old marker-caption code, crash before
+            # ledger: clean the SAME post to exact/blank and adopt.
+            # Never re-edit media or post a second copy.
+            edit = getattr(self.transport, "edit_caption", None)
+            if callable(edit):
+                try:
+                    edit(dest_topic_id, new_id, msg.exact_caption())
+                except Exception:
+                    edit = None
+            if edit is not None:
+                dest = self._get_direct(new_id, state, deadline,
+                                        "post-clean verify")
+                if dest is not None and not verify_edited(
+                        dest, msg, dest_topic_id):
+                    self.ledger.settle_slot_done(
+                        slot_claim, msg, new_id, now=self.clock())
+                    return "adopted"
+            raise DefiniteSendError(
+                "pre-edit verify: edited copy carries marker caption "
+                "and clean edit failed; park, never duplicate")
         bad = verify_placeholder(dest, msg, dest_topic_id)
         if bad:
             raise DefiniteSendError(f"pre-edit verify: {bad}; park")
@@ -528,7 +556,7 @@ class SlotEngine:
             raise DefiniteSendError(
                 f"slot attempt cap {self.cfg.max_attempts} reached; "
                 "parked for human")
-        caption = msg.caption_with_marker(self.cfg.marker_enabled)
+        caption = msg.exact_caption()
         tries = 0
         while True:
             tries += 1

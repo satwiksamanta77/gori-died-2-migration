@@ -38,7 +38,7 @@ from .models import (UPLOAD_CEILING_BYTES, AmbiguousSendError, Claim,
                      FencingError, HeadOfLineError, LeaseLost, LoopAlarm,
                      PreparedHandleExpiredError,
                      SourceMessage, TopicResult, build_payload,
-                     topic_random_id)
+                     strip_marker, topic_random_id)
 
 # Gemini speed rollout: minimum spacing between SendMedia commits
 # when the prefetch pipeline is on. Floods raise the pace above this
@@ -55,6 +55,7 @@ class Transport(Protocol):
     def bot_copy(self, dest_topic_id: int, msg: SourceMessage, caption: str) -> int: ...
     def send_placeholder(self, dest_topic_id: int, msg: SourceMessage, text: str) -> int: ...
     def edit_placeholder(self, dest_topic_id: int, new_msg_id: int, msg: SourceMessage, caption: str) -> int: ...
+    def edit_caption(self, dest_topic_id: int, new_msg_id: int, caption: str) -> int: ...
     def find_topics(self, title: str) -> list: ...
     def create_topic(self, title: str, random_id: int) -> int: ...
     def delete_messages(self, dest_topic_id: int, new_msg_ids: list) -> dict: ...
@@ -75,7 +76,7 @@ class EngineConfig:
     lease_seconds: float = 3600.0      # 60 min lease
     budget_seconds: float = 2700.0     # 45 min budget, strictly < lease
     max_attempts: int = 3
-    marker_enabled: bool = True        # caption marker; disable only if fingerprint+random_id verified live
+    marker_enabled: bool = False       # DEPRECATED/ignored: final captions are exact original or blank, never marker-bearing
     alarm_excess: int = 10
     bot_fallback: bool = True
     loop_threshold: int = 5        # same old_msg_id attempts => breaker
@@ -416,6 +417,39 @@ class Engine:
             return winner
         return dest_id
 
+    # -- exact-caption clean-up -------------------------------------------
+    def _clean_caption(self, dest_topic_id, msg, new_msg_id,
+                       current_caption):
+        """Edit a dest post whose caption is not exactly the original
+        (legacy/temporary [gori:v1:...] marker, or markdown-mangled)
+        back to exact original / blank. Returns True when the final
+        caption is exact (or already was). A transport without
+        edit_caption, or a failed edit, returns False: callers park
+        rather than ledger a marker-bearing post done, and the row
+        stays sent_unverified/intent so the next wave re-verifies
+        and retries the clean instead of re-sending (no duplicate).
+        Crash between clean edit and ledger confirm is safe: the
+        cleaned copy fingerprint-matches and is adopted next wave."""
+        exact = msg.exact_caption()
+        if current_caption == exact:
+            return True
+        edit = getattr(self.transport, "edit_caption", None)
+        if not callable(edit):
+            return False
+        try:
+            edit(dest_topic_id, new_msg_id, exact)
+        except Exception:
+            return False
+        get = getattr(self.transport, "get_message", None)
+        if callable(get):
+            try:
+                d = get(new_msg_id)
+            except Exception:
+                return False
+            if d is None or d.caption != exact:
+                return False
+        return True
+
     # -- verify / adopt --------------------------------------------------------
     def _verify(self, dest_topic_id, msg, known_new_ids, include_placeholder=False) -> Optional[DestMessage]:
         """Search destination before any resend. Marker first (exact), then
@@ -471,7 +505,18 @@ class Engine:
         if len(marker_matches) > 1:
             return None  # duplicate marker copies: park/alarm, no pick
         if marker_matches:
-            return marker_matches[0]
+            found = marker_matches[0]
+            # Legacy/temporary marker copy (crash after an old-code
+            # send, or before its clean edit): adopt the SAME post
+            # after editing its caption exact/blank. Never resend
+            # beside it; a failed clean parks via the caller.
+            if not self._clean_caption(dest_topic_id, msg,
+                                       found.new_msg_id, found.caption):
+                raise DefiniteSendError(
+                    f"dest copy {found.new_msg_id} carries a legacy "
+                    "marker caption and clean edit to exact/blank "
+                    "failed; park, never duplicate or ledger marker")
+            return found
         if placeholder_match is not None:
             return placeholder_match
         hits = search(fingerprint=msg.fingerprint)
@@ -480,6 +525,15 @@ class Engine:
                     and h.dest_topic_id == dest_topic_id
                     and h.fingerprint == msg.fingerprint
                     and identity_ok(h)):
+                # Fingerprint strips markers, so this hit may still
+                # carry a legacy marker caption: clean before adopt.
+                if h.caption != msg.exact_caption() and not \
+                        self._clean_caption(dest_topic_id, msg,
+                                            h.new_msg_id, h.caption):
+                    raise DefiniteSendError(
+                        f"dest copy {h.new_msg_id} caption is not "
+                        "exact/blank and clean edit failed; park, "
+                        "never duplicate or ledger marker")
                 return h
         return None
 
@@ -1014,6 +1068,25 @@ class Engine:
                     "source message missing/unclassifiable; parked, cursor held")
             if existing and existing["status"] in SETTLED:
                 if existing["status"] == "dead" and existing["placeholder"]:
+                    # Crash/failure after placeholder ledger but before
+                    # its caption clean: finish the clean now (same
+                    # post, exact/blank), never a second placeholder.
+                    ph_id = existing.get("new_msg_id")
+                    get = getattr(self.transport, "get_message", None)
+                    if ph_id and callable(get):
+                        try:
+                            d = get(ph_id)
+                        except Exception:
+                            d = None
+                        if d is not None and d.caption != \
+                                msg.exact_caption():
+                            if not self._clean_caption(
+                                    dest_topic_id, msg, ph_id,
+                                    d.caption):
+                                result.warnings.append(
+                                    f"placeholder {ph_id} caption "
+                                    "clean still failing; marker may "
+                                    "remain until author edit works")
                     # Real copy may have arrived (manual/bot): supersede the
                     # placeholder instead of showing/copying both.
                     found = self._verify(dest_topic_id, msg,
@@ -1032,8 +1105,14 @@ class Engine:
                                 "placeholder": 0,
                                 "new_msg_id": found.new_msg_id}
                 continue
+            # 'intent'/'parked' rows predate this wave's begin_intent:
+            # a crash after send but before confirm/attempt-count
+            # leaves exactly that shape, so verify+adopt (fingerprint)
+            # before any resend. 'pending' is discovery-only, no send
+            # can have happened under it.
             intent_preexisted = bool(existing and (
-                existing["attempts"] > 0 or existing["status"] == "sent_unverified"))
+                existing["attempts"] > 0 or existing["status"] in
+                ("intent", "sent_unverified", "parked")))
             row = self.ledger.begin_intent(claim, msg, now=self.clock())
             if row["status"] in SETTLED:
                 continue
@@ -1062,6 +1141,14 @@ class Engine:
             # Pre-upload duplicate guard (orphan copies, loop files).
             adopt = guard.adoptable(msg, intent_preexisted)
             if adopt is not None:
+                if not self._clean_caption(dest_topic_id, msg,
+                                           adopt.new_msg_id,
+                                           adopt.caption):
+                    return self._park(
+                        claim, msg, result,
+                        f"adoptable dest copy {adopt.new_msg_id} "
+                        "caption not exact/blank and clean edit "
+                        "failed; park, never duplicate", alarm=True)
                 self.ledger.confirm(claim, msg, adopt.new_msg_id, now=self.clock())
                 uploads_map[msg.old_msg_id] = {
                     "old_msg_id": msg.old_msg_id, "status": "done",
@@ -1177,6 +1264,24 @@ class Engine:
             guard.known_new_ids.add(new_id)
             if placeholder:
                 result.placeholders += 1
+                # Dummy identity (marker+fp) was temporary only:
+                # final placeholder caption is exact original/blank.
+                # Ledger is already settled, so a crash/failure here
+                # is recovered by the settled dead+placeholder clean
+                # on a later wave, never by re-sending.
+                get = getattr(self.transport, "get_message", None)
+                cur = None
+                if callable(get):
+                    try:
+                        d = get(new_id)
+                        cur = d.caption if d is not None else None
+                    except Exception:
+                        cur = None
+                if cur is not None and not self._clean_caption(
+                        dest_topic_id, msg, new_id, cur):
+                    result.warnings.append(
+                        f"placeholder {new_id} caption clean to "
+                        "exact/blank failed; recovery clean next wave")
             result.confirmed += 1
         return result
 
@@ -1195,6 +1300,17 @@ class Engine:
         if not placeholder and msg.kind == "media" and msg.size and d.size != msg.size:
             return (f"truncated/mismatched upload {new_id}: dest size {d.size} "
                     f"!= source {msg.size}; park, do not ledger done")
+        if not placeholder and d.caption != msg.exact_caption():
+            # Final caption must be exact original / blank. A marker
+            # or markdown-mangled caption is edited clean in place
+            # (same post, no duplicate); only an uncleanable caption
+            # parks sent-unverified for verify/clean next wave.
+            if self._clean_caption(dest_topic_id, msg, new_id,
+                                   d.caption):
+                return None
+            return (f"caption mismatch on copy {new_id}: dest caption "
+                    "is not exact original/blank and clean edit "
+                    "failed; park, do not ledger done")
         return None
 
     def _process_album(self, claim, dest_topic_id, album, guard, result,
@@ -1218,7 +1334,9 @@ class Engine:
             if existing and existing["status"] in SETTLED:
                 continue
             pre = bool(existing and (existing["attempts"] > 0
-                                     or existing["status"] == "sent_unverified"))
+                                     or existing["status"] in
+                                     ("intent", "sent_unverified",
+                                      "parked")))
             self.ledger.begin_intent(claim, msg, now=self.clock())
             found = None
             if pre:
@@ -1242,6 +1360,15 @@ class Engine:
                     result.placeholders += 1
                     continue
             if found is not None:
+                if not self._clean_caption(dest_topic_id, msg,
+                                           found.new_msg_id,
+                                           found.caption):
+                    return self._park(
+                        claim, msg, result,
+                        f"adoptable album dest copy {found.new_msg_id} "
+                        "caption not exact/blank and clean edit "
+                        "failed; park, never duplicate",
+                        alarm=True) or True
                 self.ledger.confirm(claim, msg, found.new_msg_id, now=self.clock())
                 if uploads_map is not None:
                     uploads_map[msg.old_msg_id] = {
@@ -1277,7 +1404,7 @@ class Engine:
                     f"album item old_msg_id={m.old_msg_id} attempt cap / "
                     "loop breaker reached; parked for human",
                     alarm=True) or True
-        captions = [m.caption_with_marker(self.cfg.marker_enabled) for m in pending]
+        captions = [m.exact_caption() for m in pending]
         flood_total, flood_waits = 0.0, 0
         while True:
             self._heartbeat_or_stop(claim)
@@ -1403,7 +1530,7 @@ class Engine:
         # any retry is the normal send path after verify. Handle
         # expiry (definite, pre-commit) reprepares exactly once.
         reprepared = False
-        caption = msg.caption_with_marker(self.cfg.marker_enabled)
+        caption = msg.exact_caption()
         oversize = msg.size > UPLOAD_CEILING_BYTES
         # Service events / source placeholders cannot be recreated as
         # themselves: ONE ledgered placeholder, counted by completeness,
