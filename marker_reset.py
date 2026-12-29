@@ -155,7 +155,8 @@ async def do_delete(scope):
                 cap = m.message or ""
                 problems = []
                 if topic_of(m) != r[1]: problems.append(f"topic {topic_of(m)}!={r[1]}")
-                if getattr(m, "sender_id", None) != me.id:
+                if not (getattr(m, "sender_id", None) in (me.id, dest)
+                        or getattr(m, "out", False)):
                     problems.append("author_mismatch")
                     log(event="author_diag", id=r[0],
                         sender_hash=sha16(str(getattr(m,"sender_id",None))),
@@ -205,7 +206,8 @@ async def do_clean(shard):
             dm = (await get_msgs(client, dest, [tid])).get(tid)
             if dm is None:
                 raise RuntimeError(f"dest {tid} missing")
-            if getattr(dm, "sender_id", None) != me.id:
+            if not (getattr(dm, "sender_id", None) in (me.id, dest)
+                    or getattr(dm, "out", False)):
                 raise RuntimeError(f"dest {tid} author mismatch shard{shard}")
             if topic_of(dm) != r[1]:
                 raise RuntimeError(f"dest {tid} topic mismatch")
