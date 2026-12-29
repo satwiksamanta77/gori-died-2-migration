@@ -207,7 +207,7 @@ def main(argv=None):
     import argparse
     p = argparse.ArgumentParser(prog="gori-chain")
     p.add_argument("mode", choices=("preflight", "next", "enable",
-                                    "disable", "status"))
+                                    "disable", "status", "repair"))
     p.add_argument("--cooldown", type=float, default=COOLDOWN_SECONDS)
     p.add_argument("--generation", type=int, default=None)
     args = p.parse_args(argv)
@@ -258,6 +258,20 @@ def main(argv=None):
                           f"manual_{args.mode}")
         print(f"chain_{args.mode} cas_won={won}")
         return 0 if won else 3
+    if args.mode == "repair":
+        # Unquarantine topics quarantined by the 2026-12-29 fetch
+        # flood crash (unhandled FloodWait -> unconfirmed release).
+        # Only quarantined rows; claimed/running topics untouched.
+        rows = client.execute(
+            "SELECT old_root FROM topics WHERE status='quarantined'"
+        ).rows
+        res = client.execute(
+            "UPDATE topics SET status='open', claimed_by=NULL, "
+            "lease_expires_at=NULL, retry_after=NULL "
+            "WHERE status='quarantined'", idempotent=True)
+        print(f"chain_repair unquarantined={res.rows_written} "
+              f"roots={[r['old_root'] for r in rows]}")
+        return 0
     state = read_state(client)
     actionable, total, done = counts(client)
     print(f"chain_status enabled={state['enabled']} "

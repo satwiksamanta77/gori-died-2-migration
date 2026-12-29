@@ -51,7 +51,7 @@ on:
       mode:
         description: "run / enable / disable / status"
         type: choice
-        options: ["run", "enable", "disable", "status"]
+        options: ["run", "enable", "disable", "status", "repair"]
         default: "run"
         required: true
       generation:
@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$MODE_RAW" =~ ^(run|enable|disable|status)$ ]] || { echo "::error::invalid mode"; exit 1; }
+          [[ "$MODE_RAW" =~ ^(run|enable|disable|status|repair)$ ]] || { echo "::error::invalid mode"; exit 1; }
           [[ "$GENERATION_RAW" =~ ^[0-9]*$ ]] || { echo "::error::invalid generation"; exit 1; }
           echo "MODE=$MODE_RAW" >> "$GITHUB_ENV"
           echo "GENERATION=$GENERATION_RAW" >> "$GITHUB_ENV"
@@ -112,8 +112,8 @@ jobs:
           if [ "$MODE" = "enable" ] || [ "$MODE" = "disable" ]; then
             PYTHONPATH=src python -m gori_deploy.chain "$MODE"
             echo "go=false" >> "$GITHUB_OUTPUT"
-          elif [ "$MODE" = "status" ]; then
-            PYTHONPATH=src python -m gori_deploy.chain status
+          elif [ "$MODE" = "status" ] || [ "$MODE" = "repair" ]; then
+            PYTHONPATH=src python -m gori_deploy.chain "$MODE"
             echo "go=false" >> "$GITHUB_OUTPUT"
           else
             if [ -n "${GENERATION:-}" ]; then

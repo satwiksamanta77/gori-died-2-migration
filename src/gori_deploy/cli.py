@@ -535,7 +535,12 @@ def discover_live(args, env=None, ledger=None, transport=None):
     if callable(connect):
         try:
             connect()
-        except (ConnectionError, TimeoutError, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 - flood/connect park
+            from gori_fixed.models import FloodWaitError as _FWE
+            if isinstance(exc, _FWE):
+                log("transport_connect_flood", seconds=exc.seconds)
+                _close_transport(transport)
+                return 2
             log("transport_connect_failed",
                 error=f"{type(exc).__name__}: {exc}")
             _close_transport(transport)
@@ -858,7 +863,12 @@ def execute(args, env=None, ledger=None, transport=None):
     if callable(connect):
         try:
             connect()
-        except (ConnectionError, TimeoutError, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 - flood/connect park
+            from gori_fixed.models import FloodWaitError as _FWE
+            if isinstance(exc, _FWE):
+                log("transport_connect_flood", seconds=exc.seconds)
+                _close_transport(transport)
+                return 2
             log("transport_connect_failed",
                 error=f"{type(exc).__name__}: {exc}")
             _close_transport(transport)
@@ -949,8 +959,9 @@ def _execute_connected(args, ledger, transport, topic_entries,
                        stats=None):
     from gori_fixed.engine import Engine, EngineConfig
     from gori_fixed.guarantees import backoff_delay
-    from gori_fixed.models import (FencingError, HeadOfLineError,
-                                   LeaseLost, LoopAlarm, SourceMessage)
+    from gori_fixed.models import (FencingError, FloodWaitError,
+                                   HeadOfLineError, LeaseLost,
+                                   LoopAlarm, SourceMessage)
 
     budget_s, lease_s = args.budget_minutes * 60, args.lease_minutes * 60
     if deadline is None:
@@ -1092,6 +1103,27 @@ def _execute_connected(args, ledger, transport, topic_entries,
                         else:
                             fetched += transport.fetch_source_messages(
                                 topic_root, part)
+                except FloodWaitError as exc:
+                    # Fetch flood (live 2026-12-29: 30s, crashed 3
+                    # shards + quarantined topics): park head with
+                    # flood-length backoff, rotate to next topic.
+                    # No send happened in this window; flush is
+                    # confirmed, never quarantine for a flood.
+                    flush_confirmed = True
+                    reason = f"flood_wait_fetch: {exc.seconds}s"
+                    retry_after = time.time() + float(exc.seconds) + 120
+                    try:
+                        ledger.park(claim, SourceMessage(
+                            topic_root, process_ids[0], kind="missing"),
+                            reason=reason, retry_after=retry_after)
+                    except Exception as pexc:  # noqa: BLE001
+                        log("park_failed", topic_root=topic_root,
+                            error=f"{type(pexc).__name__}: {pexc}")
+                    log("flood_park", topic_root=topic_root,
+                        parked_at=process_ids[0], reason=reason,
+                        retry_after=retry_after)
+                    worst = max(worst, 2)
+                    break
                 except (ConnectionError, TimeoutError, OSError) as exc:
                     # Pre-send fetch failure: park at head, stop topic,
                     # release confirmed (no quarantine crash). Nothing
