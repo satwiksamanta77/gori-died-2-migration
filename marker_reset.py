@@ -376,9 +376,7 @@ def main():
         return asyncio.run(do_delete(a.scope))
     if a.mode == "clean":
         return asyncio.run(do_clean(a.shard))
-    ids = [int(x) for x in a.ids.split(",") if x.strip()]
-    if a.ids == "all":
-        ids = [r[0] for r in PLAN]
+    ids = [r[0] for r in PLAN] if a.ids == "all" else [int(x) for x in a.ids.split(",") if x.strip()]
     return asyncio.run(do_verify(ids, a.dest_topic, a.root))
 
 if __name__ == "__main__":
