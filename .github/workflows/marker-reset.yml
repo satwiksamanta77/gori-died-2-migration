@@ -137,7 +137,7 @@ jobs:
           case "$MODE_RAW" in
             clean) python marker_reset.py clean --shard 2 ;;
             verify-ids)
-              [[ "$IDS_RAW" =~ ^[0-9,]+$ ]] || { echo "::error::ids numeric"; exit 1; }
+              [[ "$IDS_RAW" =~ ^([0-9,]+|all)$ ]] || { echo "::error::ids numeric"; exit 1; }
               python marker_reset.py verify --ids "$IDS_RAW" ;;
             diag)
               [[ "$DEST_TOPIC_RAW" =~ ^[0-9]+$ && "$ROOT_RAW" =~ ^[0-9]+$ ]] || { echo "::error::numeric"; exit 1; }

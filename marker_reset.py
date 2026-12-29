@@ -242,7 +242,9 @@ async def do_verify(ids, dest_topic, root):
     dest = int(os.environ["NEW_CHAT_ID"]); src = int(os.environ["OLD_CHAT_ID"])
     try:
         if ids:
-            found = await get_msgs(client, dest, ids)
+            found = {}
+            for i in range(0, len(ids), 100):
+                found.update(await get_msgs(client, dest, ids[i:i+100]))
             marker = [i for i, m in found.items() if MARKER_RE.search(m.message or "")]
             log(event="verify_ids", requested=len(ids), present=len(found),
                 marker_present=sorted(marker))
@@ -375,6 +377,8 @@ def main():
     if a.mode == "clean":
         return asyncio.run(do_clean(a.shard))
     ids = [int(x) for x in a.ids.split(",") if x.strip()]
+    if a.ids == "all":
+        ids = [r[0] for r in PLAN]
     return asyncio.run(do_verify(ids, a.dest_topic, a.root))
 
 if __name__ == "__main__":
