@@ -1,0 +1,237 @@
+# Continuous backfill (user-approved 2026-12-29): each run transfers
+# as much as possible for 5.5 hours, then the next run starts
+# automatically, until pending reaches 0.
+#
+# Design:
+# - 4 matrix shard jobs in PARALLEL (shards 1-4), one Telegram
+#   session each. Shard 0 is deliberately NOT in backfill: discovery
+#   owns gori2-shard-0, and a 5.5h backfill job there would queue
+#   then get discovery's pending job cancelled by the next
+#   generation (one pending per concurrency group). Discovery
+#   08:00+20:00 IST keeps scanning + its own shard-0 wave.
+#   (dynamic secret name per matrix row; a
+#   job only ever receives its own session). Per-shard concurrency
+#   groups gori2-shard-<n> are shared with migrate/discovery, so a
+#   session is never used by two processes at once; the ledger claim
+#   CAS makes same-topic double-copy impossible, and --continuous
+#   rotates the claimable-topic list by shard so shards prefer
+#   distinct starting topics (biggest/cursor-0 topics first).
+# - Budget 330 min (5.5 h) < lease 345 min (heartbeat-renewed every
+#   60 s) < job timeout 358 min < GitHub 6 h job cap. Pilot 0 =
+#   no file cap. Exact/blank captions, marker-free settled posts,
+#   park-don't-skip, flood AIMD: all engine properties, unchanged.
+# - Chain job (after all shards, if: always) runs
+#   gori_deploy.chain next: generation-CAS in Turso chain_state
+#   before dispatch, so double-start is impossible. Stops on
+#   pending=0 (disables itself), parked-only (stays enabled,
+#   recovery schedule restarts), or 2 no-progress checks (alarm,
+#   disables). Cooldown 120 s before dispatching the next run.
+# - Schedule every 6 h is RECOVERY ONLY: preflight exits go=false
+#   unless chain_state.enabled=1 and actionable pending > 0, so
+#   after completion/manual stop these ticks do nothing. It also
+#   recovers a chain dispatch that failed after the CAS.
+# - Manual doors (workflow_dispatch mode):
+#     run     = start now (preflight still requires enabled=1;
+#               use enable first if disabled)
+#     enable  = set chain enabled (no run started by this dispatch)
+#     disable = manual stop: chain will not dispatch further runs;
+#               a run already in progress finishes its budget
+#               (disable this workflow / cancel runs for hard stop)
+#     status  = print chain state + counts only
+# - Discovery cron 08:00+20:00 IST is untouched; its shard-0 job
+#   queues behind backfill shard 0 (same concurrency group), and it
+#   remains the daily-new-files path after backfill completes.
+# - Secrets step-env only, masked; no log artifacts (public repo).
+
+name: backfill
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run / enable / disable / status"
+        type: choice
+        options: ["run", "enable", "disable", "status"]
+        default: "run"
+        required: true
+      generation:
+        description: "Chain generation (set by chain dispatch; empty = claim current)"
+        type: string
+        default: ""
+        required: false
+  schedule:
+    # Recovery tick only (preflight-gated by chain_state.enabled).
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: chain preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: gori2-chain-preflight
+      cancel-in-progress: false
+    outputs:
+      go: ${{ steps.chain.outputs.go }}
+    env:
+      MODE_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'run' }}
+      GENERATION_RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.generation || '' }}
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+    steps:
+      - name: Validate mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$MODE_RAW" =~ ^(run|enable|disable|status)$ ]] || { echo "::error::invalid mode"; exit 1; }
+          [[ "$GENERATION_RAW" =~ ^[0-9]*$ ]] || { echo "::error::invalid generation"; exit 1; }
+          echo "MODE=$MODE_RAW" >> "$GITHUB_ENV"
+          echo "GENERATION=$GENERATION_RAW" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Chain state / enable / disable / status
+        id: chain
+        shell: bash
+        env:
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for _n in TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          if [ "$MODE" = "enable" ] || [ "$MODE" = "disable" ]; then
+            PYTHONPATH=src python -m gori_deploy.chain "$MODE"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          elif [ "$MODE" = "status" ]; then
+            PYTHONPATH=src python -m gori_deploy.chain status
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          else
+            if [ -n "${GENERATION:-}" ]; then
+              PYTHONPATH=src python -m gori_deploy.chain preflight --generation "$GENERATION"
+            else
+              PYTHONPATH=src python -m gori_deploy.chain preflight
+            fi
+          fi
+
+  shard:
+    name: backfill shard ${{ matrix.shard }}
+    needs: preflight
+    if: ${{ needs.preflight.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    concurrency:
+      group: gori2-shard-${{ matrix.shard }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: "1"
+            session_secret: TELEGRAM_SESSION_1
+          - shard: "2"
+            session_secret: TELEGRAM_SESSION_2
+          - shard: "3"
+            session_secret: TELEGRAM_SESSION_3
+          - shard: "4"
+            session_secret: TELEGRAM_SESSION_4
+    env:
+      EXPECTED_DB_EPOCH: ${{ vars.EXPECTED_DB_EPOCH }}
+      GORI_DC_PORT: "443"
+      GORI_PARALLEL_CONNECTIONS: "4"
+      GORI_PREFETCH_DEPTH: "2"
+      GORI_REQUIRE_CRYPTG: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Install pinned dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python -c "import cryptg, telethon; print('telethon', telethon.__version__)"
+      - name: Continuous copy wave (5.5 h budget, no pilot cap)
+        shell: bash
+        env:
+          TELEGRAM_SESSION: ${{ secrets[matrix.session_secret] }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OLD_CHAT_ID: ${{ secrets.OLD_CHAT_ID }}
+          NEW_CHAT_ID: ${{ secrets.NEW_CHAT_ID }}
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -uo pipefail
+          for _n in TELEGRAM_SESSION TELEGRAM_API_ID TELEGRAM_API_HASH \
+              BOT_TOKEN OLD_CHAT_ID NEW_CHAT_ID TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          if [ -z "${EXPECTED_DB_EPOCH:-}" ]; then
+            echo "::error::EXPECTED_DB_EPOCH required (fail closed)"
+            exit 1
+          fi
+          export GORI_EXECUTE_CONFIRM=1
+          sleep $(( ${{ matrix.shard }} * 20 ))  # stagger starts, avoid synchronized flood
+          set +e
+          PYTHONPATH=src python -m gori_deploy.cli \
+            --shard "${{ matrix.shard }}" --execute --continuous \
+            --pilot 0 --budget-minutes 330 --lease-minutes 345
+          code=$?
+          set -e
+          if [ "$code" = "2" ]; then
+            echo "backfill shard parked at a head (exit 2): success-with-park"
+            exit 0
+          fi
+          exit "$code"
+
+  chain:
+    name: chain next run
+    needs: [preflight, shard]
+    if: ${{ always() && needs.preflight.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: gori2-chain-next
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Decide and dispatch next run (CAS, cooldown 120 s)
+        shell: bash
+        env:
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for _n in TURSO_URL TURSO_DB_TOKEN GH_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          PYTHONPATH=src python -m gori_deploy.chain next --cooldown 120

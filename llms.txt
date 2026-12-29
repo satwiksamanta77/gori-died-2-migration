@@ -21,8 +21,17 @@ session-test, residue-cleanup).
   wave 200 clean (captions exact, marker 0, dup 0). At re-enable:
   done 67720, pending 7328, parked 2, dead 2, skipped 7198.
   Catalog 35601/97, deleted-id exclusions 7248. Automation LIVE:
-  discovery+migrate active, CF cron 30 2,14 UTC. Backfill+reset
-  remainder ~7.3k pending in 200/wave twice-daily waves; do not
+  discovery+migrate active, CF cron 30 2,14 UTC. Backfill+reset remainder ~7.3k pending now drains via CONTINUOUS
+  backfill (2026-12-29, user-approved): backfill.yml shards 1-4
+  parallel, budget 330m/lease 345m/timeout 358m, pilot 0,
+  --continuous refresh-claim loop, chain job CAS-dispatches next
+  generation after 120s cooldown until pending 0; stops:
+  complete->disable, parked-only->stay enabled (6h recovery tick),
+  2x no-progress->alarm-disable. Manual stop: backfill
+  mode=disable (next gen) / disable workflow+cancel (hard).
+  Shard 0 excluded so discovery is never queued/cancelled.
+  FloodWait >1200s parks+rotates; heartbeat lease capped at
+  deadline+15m, transient-tolerant. Do not
   fake-complete. Report: docs MARKER-CAPTION-BUG-FIX-2026-12-28.md
   (workspace fixed-system/docs, not in repo).
 - SINGLE BOX (2026-12-27): Dibakar gori-watch only. Prasan gori-scan machine DELETED 2026-12-27 (account kept) after 783-file hash-verified backup. No INSTABOX_SCAN_API_KEY step; Admin egress meter is single-account (gori-watch) live v24.

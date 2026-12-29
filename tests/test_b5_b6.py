@@ -44,7 +44,11 @@ class TestB5DoorsRetired(unittest.TestCase):
         base = ["append-pratham-slots.yml", "append-pratham.yml",
                 "connectivity-test.yml", "migrate.yml",
                 "verify-dest.yml"]
-        self.assertIn(names, (base, sorted(base + ["discovery.yml"])))
+        # backfill.yml: continuous backfill chain, user-approved
+        # 2026-12-29 (5.5 h runs auto-chained until pending 0).
+        self.assertIn(names, (base, sorted(base + ["discovery.yml"]),
+                              sorted(base + ["discovery.yml",
+                                             "backfill.yml"])))
         vd = (DEPLOY / ".github/workflows/verify-dest.yml").read_text()
         self.assertIn("--mode dest-topic", vd)
         self.assertNotIn("dry_run", vd)

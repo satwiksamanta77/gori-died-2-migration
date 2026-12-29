@@ -153,6 +153,11 @@ def build_parser():
     p.add_argument("--max-album-gb", type=float, default=0.0,
                    help="album byte cap in GiB (0=unlimited; over-cap album parks whole)")
     p.add_argument("--lease-minutes", type=float, default=60.0)
+    p.add_argument("--continuous", action="store_true",
+                   help="backfill mode: refresh claimable topic list "
+                        "and keep claiming distinct topics until the "
+                        "budget deadline or no claimable/progress; "
+                        "requires --pilot 0, no --topic, shard 0-4")
     p.add_argument("--alarm-excess", type=int, default=10,
                    help="guard duplicate-excess alarm threshold "
                         "(operator override for legacy-duplicate "
@@ -202,6 +207,14 @@ def validate_args(args):
                 f"{args.lease_minutes}m (old system: 48 > 40)")
     if args.execute and args.dry_run:
         return "--execute and --dry-run are mutually exclusive"
+    if getattr(args, "continuous", False):
+        if args.shard not in ("0", "1", "2", "3", "4"):
+            return "--continuous requires --shard 0-4 (one session)"
+        if args.pilot or args.topic:
+            return "--continuous requires --pilot 0 and no --topic"
+        if getattr(args, "slot_phase", "") or \
+                getattr(args, "placeholder_head", None):
+            return "--continuous cannot combine with slot/placeholder"
     if getattr(args, "alarm_excess", 10) != 10 and (
             not args.topic or not args.pilot
             or args.alarm_excess < 0):
@@ -526,7 +539,7 @@ def discover_live(args, env=None, ledger=None, transport=None):
             log("transport_connect_failed",
                 error=f"{type(exc).__name__}: {exc}")
             _close_transport(transport)
-            return 2
+            return 5  # distinct from park(2): dead session must fail visibly
     try:
         from gori_fixed.models import FencingError, FloodWaitError
         from .discovery import (DiscoveryRefused, apply_plan,
@@ -702,21 +715,42 @@ class Heartbeat(threading.Thread):
     """Renew lease while copying; failure sets stop flag + logs alarm.
     Engine also heartbeats before every send (sync check)."""
 
-    def __init__(self, ledger, claim, lease_seconds, interval=60.0):
+    def __init__(self, ledger, claim, lease_seconds, interval=60.0,
+                 deadline=None):
         super().__init__(daemon=True)
         self.ledger, self.claim = ledger, claim
         self.lease_seconds, self.interval = lease_seconds, interval
+        self.deadline = deadline
         self.stop_flag = threading.Event()
         self.lost = False
 
     def run(self):
+        transient_failures = 0
         while not self.stop_flag.wait(self.interval):
+            # Cap lease expiry at deadline + 15m grace: a killed
+            # runner must not leave the topic unclaimable for the
+            # full lease (345m in backfill mode) after death.
+            renew = self.lease_seconds
+            if self.deadline is not None:
+                renew = min(renew, max(
+                    120.0, self.deadline - time.time() + 900.0))
             try:
-                ok = self.ledger.heartbeat(self.claim, self.lease_seconds)
-            except Exception as exc:  # noqa: BLE001 - alarm, stop copying
+                ok = self.ledger.heartbeat(self.claim, renew)
+            except Exception as exc:  # noqa: BLE001 - transient?
+                # One Turso blip must not quarantine the topic:
+                # tolerate 4 consecutive transient failures (lease
+                # is long, interval 60s); fencing False is instant.
+                transient_failures += 1
+                if transient_failures < 5:
+                    log("heartbeat_transient_failure",
+                        topic_root=self.claim.topic_root,
+                        failures=transient_failures,
+                        error=f"{type(exc).__name__}: {exc}")
+                    continue
                 ok, err = False, f"{type(exc).__name__}: {exc}"
             else:
                 err = ""
+                transient_failures = 0
             if not ok:
                 self.lost = True
                 log("loop_alarm", kind="heartbeat_lost",
@@ -804,7 +838,9 @@ def execute(args, env=None, ledger=None, transport=None):
     # Allowlist mapping comes from the ledger (policy-allowed topics
     # with a dest mapping; open allowlisted included), never titles.
     topic_entries = ([ledger.topic(args.topic)] if args.topic
-                     else ledger.pending_topics(limit=20))
+                     else ledger.pending_topics(
+                         limit=50 if getattr(args, "continuous", False)
+                         else 20))
     topic_entries = [t for t in topic_entries if t]
     if transport is None:
         from .telethon_adapter import TelethonTransport
@@ -826,7 +862,7 @@ def execute(args, env=None, ledger=None, transport=None):
             log("transport_connect_failed",
                 error=f"{type(exc).__name__}: {exc}")
             _close_transport(transport)
-            return 2
+            return 5  # distinct from park(2): dead session must fail visibly
     try:
         if getattr(args, "slot_phase", ""):
             if env.get("GORI_SLOT_MODE") != "1":
@@ -837,6 +873,68 @@ def execute(args, env=None, ledger=None, transport=None):
             from .slot_cli import execute_slots
             return execute_slots(args, ledger, transport,
                                  topic_entries, expected_epoch, log)
+        if getattr(args, "continuous", False):
+            # Backfill mode: one shared budget deadline; refresh the
+            # claimable-topic list each round so a shard that finishes
+            # small topics picks up the next distinct topic instead of
+            # idling while other shards hold the big ones. Topic list
+            # is rotated by shard so 5 parallel shards prefer 5
+            # different starting topics; the claim CAS still makes
+            # same-topic double-copy impossible. Stop when: deadline,
+            # no claimable topics, or a full round processed nothing
+            # (all claimed by others / parked) -- never spin.
+            deadline = time.time() + args.budget_minutes * 60
+            shard_i = int(args.shard)
+            worst, round_no, waits = 0, 0, 0
+            while time.time() < deadline:
+                round_no += 1
+                entries = [t for t in ledger.pending_topics(limit=50)
+                           if t]
+                if not entries:
+                    log("continuous_stop", reason="no_claimable_topics",
+                        rounds=round_no)
+                    break
+                rot = shard_i % len(entries)
+                entries = entries[rot:] + entries[:rot]
+                # Keep transport allowlist in sync with ledger-verified
+                # allowed+mapped topics (refreshed rounds may surface
+                # topics not in the initial snapshot).
+                if getattr(transport, "allowed_topics", None) is not None:
+                    for t in entries:
+                        if t.get("allowed") and t.get("dest_topic_id"):
+                            transport.allowed_topics[t["topic_root"]] = \
+                                t["dest_topic_id"]
+                stats = {}
+                code = _execute_connected(
+                    args, ledger, transport, entries, expected_epoch,
+                    prefetch_depth=prefetch_depth,
+                    slot_recovery_bypass=slot_bypass,
+                    deadline=deadline, stats=stats)
+                worst = max(worst, code)
+                log("continuous_round", round=round_no,
+                    processed=stats.get("processed", 0),
+                    topics_claimed=stats.get("topics_claimed", 0),
+                    exit_code=code,
+                    minutes_left=round((deadline - time.time()) / 60, 1))
+                if code >= 3:
+                    log("continuous_stop", reason="alarm_exit",
+                        rounds=round_no)
+                    break
+                if not stats.get("processed"):
+                    # All topics leased by other shards or in park
+                    # backoff: wait and re-query instead of wasting
+                    # the rest of this shard's budget (max 3 waits).
+                    if waits < 3 and deadline - time.time() > 900:
+                        waits += 1
+                        log("continuous_wait", waits=waits,
+                            reason="all_claimed_or_parked")
+                        time.sleep(min(600, deadline - time.time() - 60))
+                        continue
+                    log("continuous_stop",
+                        reason="round_no_progress_all_claimed_or_parked",
+                        rounds=round_no)
+                    break
+            return worst
         return _execute_connected(args, ledger, transport,
                                   topic_entries, expected_epoch,
                                   prefetch_depth=prefetch_depth,
@@ -847,14 +945,16 @@ def execute(args, env=None, ledger=None, transport=None):
 
 def _execute_connected(args, ledger, transport, topic_entries,
                        expected_epoch, prefetch_depth=0,
-                       slot_recovery_bypass=False):
+                       slot_recovery_bypass=False, deadline=None,
+                       stats=None):
     from gori_fixed.engine import Engine, EngineConfig
     from gori_fixed.guarantees import backoff_delay
     from gori_fixed.models import (FencingError, HeadOfLineError,
                                    LeaseLost, LoopAlarm, SourceMessage)
 
     budget_s, lease_s = args.budget_minutes * 60, args.lease_minutes * 60
-    deadline = time.time() + budget_s
+    if deadline is None:
+        deadline = time.time() + budget_s
     stopping = {"flag": False}
 
     def _sigterm(_sig, _frm):
@@ -880,6 +980,12 @@ def _execute_connected(args, ledger, transport, topic_entries,
             log("topic_refused", topic_root=topic_root,
                 reason="not policy-allowed")
             continue
+        if getattr(args, "continuous", False):
+            retry_after = topic.get("retry_after")
+            if retry_after and retry_after > time.time():
+                log("topic_in_park_backoff", topic_root=topic_root,
+                    retry_after=retry_after)
+                continue
         dest_topic_id = topic.get("dest_topic_id")
         if not dest_topic_id:
             log("topic_refused", topic_root=topic_root,
@@ -902,7 +1008,7 @@ def _execute_connected(args, ledger, transport, topic_entries,
         if claim is None:
             log("topic_not_claimed", topic_root=topic_root)
             continue
-        hb = Heartbeat(ledger, claim, lease_s)
+        hb = Heartbeat(ledger, claim, lease_s, deadline=deadline)
         hb.start()
         flush_confirmed = False
 
@@ -1048,7 +1154,8 @@ def _execute_connected(args, ledger, transport, topic_entries,
                 if hasattr(transport, "set_wave_deadline"):
                     transport.set_wave_deadline(deadline)
                 engine = Engine(ledger, transport, EngineConfig(
-                    lease_seconds=lease_s, budget_seconds=budget_s,
+                    lease_seconds=lease_s,
+                    budget_seconds=max(60.0, min(budget_s, deadline - time.time())),
                     expected_epoch=expected_epoch,
                     max_wave_bytes=int(getattr(args, "max_wave_gb", 0) * 1024**3),
                     max_album_bytes=int(getattr(args, "max_album_gb", 0) * 1024**3),
@@ -1138,6 +1245,10 @@ def _execute_connected(args, ledger, transport, topic_entries,
                     break
                 # else: more pending beyond window; loop re-reads.
             flush_confirmed = not hb.lost
+            if stats is not None:
+                stats["processed"] = stats.get("processed", 0) + processed
+                stats["topics_claimed"] = \
+                    stats.get("topics_claimed", 0) + 1
             if remaining is not None:
                 remaining -= processed
             comp = ledger.checkpoint(topic_root, limit=500)

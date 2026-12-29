@@ -5,6 +5,14 @@ into the private destination group **My courses**, one file at a time,
 in order, captions preserved. State lives in Turso; the site
 (ssccourses) reads the same ledger and streams from the InstaBox box.
 
+> **Status (2026-12-29): continuous backfill live (user-approved).**
+> backfill.yml: shards 1-4 parallel, 5.5 h budget/run, no pilot cap,
+> auto-chained next run until pending 0 (chain_state generation CAS,
+> stop on complete/parked-only/2x no-progress; manual stop =
+> backfill mode=disable). Shard 0 stays discovery-only so daily
+> 08:00+20:00 IST discovery is never queued/cancelled. Marker-caption
+> bug fixed 2026-12-29 (exact/blank captions, zero settled markers).
+>
 > **Status (2026-12-28): missing-topics fix live, automation re-enabled.**
 > User decision: hard-skip ONLY 1, 37758, 37761, 93448, 105647, 141377;
 > start 14 (120116, 120122, 124552, 125300, 129396, 130231, 132517,

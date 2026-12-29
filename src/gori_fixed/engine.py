@@ -101,6 +101,7 @@ class EngineConfig:
     # commit gate sends the current file. Opt-in per wave via
     # GORI_PREFETCH_DEPTH (append workflow sets 2).
     prefetch_disk_budget_bytes: int = PREFETCH_DEFAULT_DISK_BUDGET_BYTES
+    max_flood_sleep_seconds: float = 1200.0  # single FloodWait longer than this parks+rotates instead of sleeping the budget away (backfill 5.5h)
     send_pace_seconds: float = 0.0  # min spacing between commits;
     # forced to >= PREFETCH_MIN_SEND_PACE_SECONDS when prefetch on.
     # The transport AIMD controller may raise it after send floods.
@@ -1421,6 +1422,11 @@ class Engine:
                     self._park(claim, pending[0], result,
                                f"album flood wait malformed/storm ({e.seconds!r}); park")
                     return True
+                if e.seconds > self.cfg.max_flood_sleep_seconds:
+                    self._park(claim, pending[0], result,
+                               f"album flood wait {e.seconds}s exceeds "
+                               "max flood sleep; park and rotate")
+                    return True
                 flood_total += e.seconds
                 if flood_total > self.cfg.budget_seconds:
                     self._park(claim, pending[0], result,
@@ -1634,6 +1640,10 @@ class Engine:
                     # exceed budget and attempts never consume -- without
                     # an iteration cap this loops forever inside the claim.
                     raise DefiniteSendError("flood storm (>100 waits); park")
+                if e.seconds > self.cfg.max_flood_sleep_seconds:
+                    raise DefiniteSendError(
+                        f"flood wait {e.seconds}s exceeds max flood "
+                        "sleep; park and rotate topic")
                 flood_total += e.seconds
                 if flood_total > self.cfg.budget_seconds:
                     # Repeated floods must not loop forever inside one claim

@@ -360,7 +360,7 @@ class ExecuteConnectTest(unittest.TestCase):
                 self.order.append("close")
         t = BadConnect()
         code, out, inner = self._run(t)
-        self.assertEqual(code, 2, out)
+        self.assertEqual(code, 5, out)  # distinct from park(2)
         self.assertNotIn("claim", t.order)
         self.assertEqual(t.order, ["connect", "close"])
         self.assertNotEqual(inner.topic(61731)["status"],
