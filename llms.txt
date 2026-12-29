@@ -1,6 +1,6 @@
 # Gori died 2 migration — agent system map (llms.txt)
 # Read this first. Then README.md (overview) and README-DEPLOY.md (runbook).
-# Last updated: 2026-12-27. Repo is PUBLIC: secret NAMES only, never values.
+# Last updated: 2026-12-29. Repo is PUBLIC: secret NAMES only, never values.
 
 ## What this is
 Copies closed topics from protected Telegram source group "Gori died 2"
@@ -12,8 +12,19 @@ code is gone and must never run again. Do not recreate send/delete
 test doors (retired: pilot.yml, lane-a.yml, lane_a_ops.py,
 session-test, residue-cleanup).
 
-## Current state (2026-12-27, recheck live before quoting)
-- Append COMPLETE + discovery catch-up: done 68298, dead 2, skipped 7162, pending 0. Catalog 36362/97.
+## Current state (2026-12-29, recheck live before quoting)
+- Marker-caption bug FIXED + clean re-migration started: final caption
+  EXACT original or blank, zero visible [gori:v1:] marker. 1,184 marker
+  posts deleted (1,183 done + 1 orphan), 1,183 rows reset pending,
+  6 clean-edited in place (2 dead placeholders + 4 skip-6 Doubt rows
+  that can never re-copy under hard-skip). Pilot 139798 8/8 + first
+  wave 200 clean (captions exact, marker 0, dup 0). At re-enable:
+  done 67720, pending 7328, parked 2, dead 2, skipped 7198.
+  Catalog 35601/97, deleted-id exclusions 7248. Automation LIVE:
+  discovery+migrate active, CF cron 30 2,14 UTC. Backfill+reset
+  remainder ~7.3k pending in 200/wave twice-daily waves; do not
+  fake-complete. Report: docs MARKER-CAPTION-BUG-FIX-2026-12-28.md
+  (workspace fixed-system/docs, not in repo).
 - SINGLE BOX (2026-12-27): Dibakar gori-watch only. Prasan gori-scan machine DELETED 2026-12-27 (account kept) after 783-file hash-verified backup. No INSTABOX_SCAN_API_KEY step; Admin egress meter is single-account (gori-watch) live v24.
 - Epoch: meta.db_epoch = gori-2026-12-23-1. Every execute surface
   asserts vars.EXPECTED_DB_EPOCH (GitHub) / EXPECTED_DB_EPOCH (Workers)
@@ -60,8 +71,14 @@ session-test, residue-cleanup).
 ## Guarantees (do not weaken; tests enforce most)
 - Intent-first: ledger intent row BEFORE any Telegram send.
   Idempotency UNIQUE(topic_root, old_msg_id) + idempotency_key.
-- Marker verify/adopt: ambiguous send -> search dest by marker +
-  fingerprint before retry. No blind retry double-post.
+- Exact caption: send/edit with parse_mode=None (Telethon: () means
+  client-default MARKDOWN and mangles captions; None disables it --
+  live pilot proof 2026-12-29). Final caption exact original/blank,
+  never a visible marker. Legacy marker copies recognised on verify
+  (marker search + fingerprint) and clean-edited by author shard
+  before ledgering done; failed clean parks, never duplicates.
+  Slot dummies/placeholders carry marker+fp TEMPORARILY only and are
+  clean-edited exact/blank when settled.
 - Head-of-line (HoL): manifest from pending ids before fetch;
   first absent/wrong-topic id parks topic at that head (park_reason,
   jittered retry_after, exit 2); strict prefix only; cursor never

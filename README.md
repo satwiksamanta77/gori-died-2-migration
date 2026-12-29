@@ -69,7 +69,7 @@ Operator (break-glass) ─── workflow_dispatch ──▶ migrate / append-pr
 ## Guarantees (why duplicates cannot refill)
 
 Ledger-first intent · idempotency on `(topic_root, old_msg_id)` ·
-send-verify/adopt by marker + fingerprint before any retry · no blind
+exact-caption send (parse_mode=None; () is Telethon default markdown), verify/adopt by fingerprint (legacy marker recognised + clean-edited) before any retry · no blind
 retry double-post · atomic ledger + cursor · lease fencing with
 heartbeat (budget 45m < lease 60m < job timeout 55m) · strict
 head-of-line: a missing/wrong-topic head **parks** the topic with a

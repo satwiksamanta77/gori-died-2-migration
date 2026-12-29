@@ -55,8 +55,11 @@ prevents same-topic double-copy.
   strict prefix before it is processed; cursor never jumps a hole;
   other topics continue next wave. Problem topics are parked pending,
   never skipped.
-- **Marker verify/adopt:** intent row before any send; ambiguous send
-  outcomes are reconciled by searching dest for the marker +
+- **Exact caption + verify/adopt:** final caption is the exact
+  original or blank, never a visible marker; send/edit parse_mode=None
+  (Telethon () = default markdown, mangles text). Intent row before
+  any send; ambiguous outcomes reconciled by fingerprint (legacy
+  marker copies clean-edited by author before ledgering) +
   fingerprint before any retry. No blind retry double-post.
 - **Fencing:** every ledger write carries the claim fencing token,
   checked in the same transaction; budget 45m < lease 60m < job
