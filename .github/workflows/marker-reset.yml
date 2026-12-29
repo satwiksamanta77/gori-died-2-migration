@@ -28,6 +28,11 @@ on:
         type: string
         default: "0"
         required: false
+      pubkey_b64:
+        description: "backup mode: base64 RSA public key PEM (public, not secret)"
+        type: string
+        default: ""
+        required: false
 permissions:
   contents: read
 jobs:
@@ -137,3 +142,48 @@ jobs:
             marker_clean_checkpoint.json
             marker_verify.json
           if-no-files-found: ignore
+
+  backup:
+    name: turso backup encrypted artifact
+    if: ${{ inputs.confirm == 'MARKER-RESET-2026-12-28' && inputs.mode == 'backup' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: gori2-turso
+      cancel-in-progress: false
+    env:
+      PUBKEY_B64: ${{ inputs.pubkey_b64 }}
+      GORI_MARKER_RESET_CONFIRM: MARKER-RESET-2026-12-28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: export and encrypt
+        env:
+          TURSO_URL: ${{ secrets.TURSO_URL }}
+          TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for _n in TURSO_URL TURSO_DB_TOKEN; do
+            _v="${!_n:-}"
+            while IFS= read -r _line; do
+              [ -n "$_line" ] && echo "::add-mask::$_line"
+            done <<< "$_v"
+          done
+          python marker_reset.py backup
+          tar -czf backup.tgz backup
+          printf '%s' "$PUBKEY_B64" | base64 -d > pub.pem
+          openssl rand -out session.key 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in backup.tgz -out backup.tgz.enc -pass file:session.key
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem -pkeyopt rsa_padding_mode:oaep -in session.key -out session.key.enc
+          rm -rf backup backup.tgz session.key pub.pem
+          ls -la backup.tgz.enc session.key.enc
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: marker-backup-enc-${{ github.run_id }}
+          path: |
+            backup.tgz.enc
+            session.key.enc
+          if-no-files-found: error

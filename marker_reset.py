@@ -269,9 +269,48 @@ async def do_verify(ids, dest_topic, root):
     finally:
         await client.disconnect()
 
+
+def do_backup():
+    """Export all non-FTS tables to backup/ (workflow encrypts it)."""
+    import datetime
+    db = turso()
+    os.makedirs("backup", exist_ok=True)
+    schema = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").rows
+    json.dump(schema, open("backup/schema.json","w"), indent=1)
+    skip = ("topics_fts","uploads_fts","sqlite_stat")
+    tables = [r["name"] for r in schema if r["type"]=="table" and not r["name"].startswith(skip)]
+    manifest = {"exported_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "excluded_derived":[r["name"] for r in schema if r["type"]=="table" and r["name"].startswith(skip)],
+                "tables":{}}
+    for t in tables:
+        cols = db.execute(f"PRAGMA table_info({t})").rows
+        colnames=[c["name"] for c in cols]
+        pk=[c["name"] for c in sorted([c for c in cols if c["pk"]],key=lambda c:c["pk"])] or ["rowid"]
+        total=db.execute(f"SELECT COUNT(*) n FROM {t}").one()["n"]
+        rows=[]; last=None
+        while True:
+            sel="rowid AS __rowid, *" if pk==["rowid"] else "*"
+            where=""; args=()
+            if last is not None:
+                if len(pk)==1: where=f" WHERE {pk[0]}>?"; args=(last[0],)
+                else: where=f" WHERE ({','.join(pk)})>({','.join('?'*len(pk))})"; args=tuple(last)
+            batch=db.execute(f"SELECT {sel} FROM {t}{where} ORDER BY {','.join(pk)} LIMIT 2000",args).rows
+            if not batch: break
+            rows.extend(batch); last=[batch[-1][x if x!="rowid" else "__rowid"] for x in pk]
+            if len(batch)<2000: break
+        assert len(rows)==total,(t,len(rows),total)
+        path=f"backup/{t}.json"
+        json.dump({"columns":colnames,"pk":pk,"rows":rows},open(path,"w"))
+        manifest["tables"][t]={"rows":total,"sha256":hashlib.sha256(open(path,"rb").read()).hexdigest(),
+                               "bytes":os.path.getsize(path),"pk":pk}
+        log(event="backup_table",table=t,rows=total)
+    json.dump(manifest,open("backup/manifest.json","w"),indent=1)
+    log(event="backup_complete",tables=len(tables))
+    return 0
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["delete", "clean", "verify"])
+    ap.add_argument("mode", choices=["delete", "clean", "verify", "backup"])
     ap.add_argument("--scope", default="rest")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--ids", default="")
@@ -280,6 +319,8 @@ def main():
     a = ap.parse_args()
     if os.environ.get("GORI_MARKER_RESET_CONFIRM") != "MARKER-RESET-2026-12-28":
         print("confirm env missing"); return 4
+    if a.mode == "backup":
+        return do_backup()
     if a.mode == "delete":
         return asyncio.run(do_delete(a.scope))
     if a.mode == "clean":
