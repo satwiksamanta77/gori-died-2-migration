@@ -328,6 +328,49 @@ class TursoLedgerTest(unittest.TestCase):
                  self.ledger.pending_topics(10, now=5001.0)]
         self.assertIn(100, roots)
 
+    def test_pending_topics_only_unsettled_skips_empty_topics(self):
+        # 400/500: cursor < top_msg but no unsettled upload (the
+        # 2026-12-30 empty-topic churn). Default keeps them;
+        # only_unsettled (continuous) returns just topic 100.
+        default = [r["topic_root"] for r in
+                   self.ledger.pending_topics(10, now=1003.0)]
+        self.assertIn(400, default)
+        only = [r["topic_root"] for r in self.ledger.pending_topics(
+            10, now=1003.0, only_unsettled=True)]
+        self.assertEqual(only, [100])
+        with self.assertRaises(ValueError):
+            self.ledger.pending_topics(10, now=1003.0,
+                                       only_unsettled="yes")
+
+    def test_unsettled_wait_hint_and_intent_head(self):
+        # Intent row left by a cancelled shard (133409/133411 shape):
+        # it is unsettled work, heads pending_uploads, and
+        # begin_intent re-adopts it under the new claim (engine then
+        # verify+adopts in dest before any send; no blind resend).
+        self.fake.db.execute(
+            "INSERT INTO uploads(topic_root, old_msg_id, status) "
+            "VALUES (400, 11, 'intent')")
+        only = [r["topic_root"] for r in self.ledger.pending_topics(
+            10, now=1003.0, only_unsettled=True)]
+        self.assertIn(400, only)
+        head = self.ledger.pending_uploads(400, limit=5)[0]
+        self.assertEqual((head["old_msg_id"], head["status"]),
+                         (11, "intent"))
+        c = self.ledger.claim(400, "w-next", 100, 10, now=1004.0)
+        self.assertIsNotNone(c)
+        row = self.ledger.begin_intent(c, msg(400, 11), now=1005.0)
+        self.assertEqual(row["status"], "intent")
+        self.assertEqual(row["fencing_token"], c.fencing_token)
+        # Parked topic: hint still reports the work + nearest retry
+        # so continuous waits instead of exiting.
+        c100 = self.claim100(now=1006.0)
+        self.ledger.park(c100, msg(100, 10), now=1007.0,
+                         reason="flood_wait_fetch: 30s",
+                         retry_after=5000.0)
+        topics, nearest = self.ledger.unsettled_wait_hint(now=1008.0)
+        self.assertGreaterEqual(topics, 2)
+        self.assertEqual(nearest, 5000.0)
+
     def test_supersede_placeholder(self):
         c = self.claim100()
         self.ledger.begin_intent(c, msg(100, 10), now=1001.0)

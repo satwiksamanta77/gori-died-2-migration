@@ -315,6 +315,110 @@ ALBUM_LOOKAHEAD = 11    # pending ids fetched past the cap to see an
 ALBUM_MAX_ITEMS = 100   # sanity cap: a grouped run larger than this
                         # parks, never splits and never bulk-sends
 
+# Continuous backfill fetch discipline (2026-12-30 live failure:
+# 500-id windows in batch-100 getMessages flooded, every shard
+# parked the same topic heads, rounds processed 0). Small window,
+# small batches (workflow passes --batch-size 25), paced batches,
+# and fetch FloodWait sleeps in place + retries the SAME batch
+# instead of parking the head for all four shards to re-flood.
+CONTINUOUS_WINDOW = 50        # pending ids per fetch/process window
+FETCH_PACE_SECONDS = 1.5      # min gap between fetch batches
+FETCH_FLOOD_MAX_WAIT = 600.0  # total in-place flood sleep per window
+CONTINUOUS_WAIT_CAP = 600.0   # max sleep between zero-progress rounds
+CONTINUOUS_WAIT_DEFAULT = 300.0
+
+
+def rotation_offset(shard_i, count, shards=4):
+    """Spread shard starting points across the topic list.
+
+    Old rot=shard_i % len offset shards by 1, so 4 shards marched
+    the same sequence one step apart and collided on the same
+    heads. (shard-1)*count//shards gives distinct starts among
+    the ~10 pending topics (count=10 -> 0, 2, 5, 7)."""
+    if count <= 1:
+        return 0
+    return ((int(shard_i) - 1) % shards) * count // shards
+
+
+def rotate_entries(entries, shard_i):
+    entries = list(entries)
+    rot = rotation_offset(shard_i, len(entries))
+    return entries[rot:] + entries[:rot]
+
+
+def fetch_window(transport, topic_root, window_ids, batch_size,
+                 deadline, pace=0.0, sleep=time.sleep, now=time.time,
+                 max_flood_wait=FETCH_FLOOD_MAX_WAIT):
+    """Fetch one window in paced batches; FloodWait sleeps in place.
+
+    On FloodWaitError: sleep seconds+5 and retry the SAME batch,
+    up to max_flood_wait total sleep for the window and never past
+    the deadline; only then re-raise so the caller parks the head.
+    No send has happened for this window, so retrying the fetch is
+    always duplicate-safe. Returns (fetched, missing_ids, wrong_ids).
+    """
+    from gori_fixed.models import FloodWaitError
+    fetched, missing_ids, wrong_ids = [], [], []
+    detailed = getattr(transport, "fetch_source_messages_detailed",
+                       None)
+    waited = 0.0
+    first_batch = True
+    for i in range(0, len(window_ids), batch_size):
+        part = window_ids[i:i + batch_size]
+        if pace and not first_batch:
+            sleep(min(pace, max(0.0, deadline - now())))
+        first_batch = False
+        while True:
+            try:
+                if callable(detailed):
+                    got = detailed(topic_root, part)
+                    fetched += got.get("messages") or []
+                    missing_ids += got.get("missing") or []
+                    wrong_ids += got.get("wrong_topic") or []
+                else:
+                    fetched += transport.fetch_source_messages(
+                        topic_root, part)
+                break
+            except FloodWaitError as exc:
+                wait = float(exc.seconds) + 5.0
+                if (waited + wait > max_flood_wait
+                        or now() + wait >= deadline):
+                    raise
+                log("fetch_flood_sleep", topic_root=topic_root,
+                    flood_seconds=exc.seconds, sleep_seconds=wait,
+                    waited_total=waited + wait)
+                sleep(wait)
+                waited += wait
+    return fetched, missing_ids, wrong_ids
+
+
+def continuous_wait_seconds(ledger, deadline, now=None):
+    """Seconds to wait before the next continuous round, or None
+    to stop. None only when no unsettled topic exists at all (or
+    the deadline has passed). Work that exists but is leased /
+    in park backoff waits until the nearest retry_after, capped
+    at CONTINUOUS_WAIT_CAP (default CONTINUOUS_WAIT_DEFAULT when
+    no retry_after is known, e.g. all topics leased by others)."""
+    now = time.time() if now is None else now
+    if deadline - now <= 0:
+        return None
+    hint = getattr(ledger, "unsettled_wait_hint", None)
+    if not callable(hint):
+        return None
+    try:
+        topics, nearest = hint(now=now)
+    except Exception as exc:  # noqa: BLE001 - bounded wait, retry
+        log("continuous_wait_hint_failed",
+            error=f"{type(exc).__name__}: {exc}")
+        return max(1.0, min(CONTINUOUS_WAIT_DEFAULT, deadline - now))
+    if not topics:
+        return None
+    if nearest and nearest > now:
+        wait = min(CONTINUOUS_WAIT_CAP, nearest - now + 5.0)
+    else:
+        wait = CONTINUOUS_WAIT_DEFAULT
+    return max(1.0, min(wait, deadline - now))
+
 
 def split_strict_prefix(topic_root, requested_ids, fetched_msgs,
                         missing_ids=(), wrong_topic_ids=()):
@@ -803,6 +907,85 @@ def _speed_env(env):
     return depth, raw_gate == "1"
 
 
+def run_continuous(args, ledger, transport, expected_epoch,
+                   prefetch_depth=0, slot_bypass=False, deadline=None,
+                   sleep=time.sleep, now=time.time, execute_round=None):
+    """Backfill loop: one shared budget deadline; refresh the
+    unsettled-topic list each round, rotated so shards start on
+    distinct topics; claim CAS makes same-topic double-copy
+    impossible.
+
+    No early exit (2026-12-30: shards quit after 3 zero-progress
+    waits with 250+ min of budget left): while the deadline remains
+    and unsettled topics exist, a zero-progress round (all topics
+    leased by other shards or in park backoff) waits until the
+    nearest retry_after (capped) and retries. Stop only on: no
+    unsettled topics at all, alarm exit >= 3, or deadline."""
+    if deadline is None:
+        deadline = now() + args.budget_minutes * 60
+    if execute_round is None:
+        def execute_round(entries, stats):
+            return _execute_connected(
+                args, ledger, transport, entries, expected_epoch,
+                prefetch_depth=prefetch_depth,
+                slot_recovery_bypass=slot_bypass,
+                deadline=deadline, stats=stats)
+    shard_i = int(args.shard)
+    worst, round_no, waits = 0, 0, 0
+    while now() < deadline:
+        round_no += 1
+        try:
+            entries = [t for t in ledger.pending_topics(
+                limit=50, only_unsettled=True) if t]
+        except Exception as exc:  # noqa: BLE001 - bounded retry
+            log("continuous_topics_failed",
+                error=f"{type(exc).__name__}: {exc}")
+            entries = []
+            wait = max(1.0, min(CONTINUOUS_WAIT_DEFAULT,
+                                deadline - now()))
+            waits += 1
+            log("continuous_wait", waits=waits, wait_seconds=wait,
+                reason="topics_read_failed")
+            sleep(wait)
+            continue
+        if entries:
+            entries = rotate_entries(entries, shard_i)
+            # Keep transport allowlist in sync with ledger-verified
+            # allowed+mapped topics (refreshed rounds may surface
+            # topics not in the initial snapshot).
+            if getattr(transport, "allowed_topics", None) is not None:
+                for t in entries:
+                    if t.get("allowed") and t.get("dest_topic_id"):
+                        transport.allowed_topics[t["topic_root"]] = \
+                            t["dest_topic_id"]
+            stats = {}
+            code = execute_round(entries, stats)
+            worst = max(worst, code)
+            log("continuous_round", round=round_no,
+                processed=stats.get("processed", 0),
+                topics_claimed=stats.get("topics_claimed", 0),
+                exit_code=code,
+                minutes_left=round((deadline - now()) / 60, 1))
+            if code >= 3:
+                log("continuous_stop", reason="alarm_exit",
+                    rounds=round_no)
+                break
+            if stats.get("processed"):
+                waits = 0
+                continue
+        wait = continuous_wait_seconds(ledger, deadline, now=now())
+        if wait is None:
+            log("continuous_stop", reason="no_unsettled_topics",
+                rounds=round_no)
+            break
+        waits += 1
+        log("continuous_wait", waits=waits, wait_seconds=round(wait, 1),
+            reason="all_claimed_or_parked",
+            minutes_left=round((deadline - now()) / 60, 1))
+        sleep(wait)
+    return worst
+
+
 def execute(args, env=None, ledger=None, transport=None):
     env = os.environ if env is None else env
     try:
@@ -847,8 +1030,9 @@ def execute(args, env=None, ledger=None, transport=None):
     # with a dest mapping; open allowlisted included), never titles.
     topic_entries = ([ledger.topic(args.topic)] if args.topic
                      else ledger.pending_topics(
-                         limit=50 if getattr(args, "continuous", False)
-                         else 20))
+                         limit=50, only_unsettled=True)
+                     if getattr(args, "continuous", False)
+                     else ledger.pending_topics(limit=20))
     topic_entries = [t for t in topic_entries if t]
     if transport is None:
         from .telethon_adapter import TelethonTransport
@@ -887,67 +1071,10 @@ def execute(args, env=None, ledger=None, transport=None):
             return execute_slots(args, ledger, transport,
                                  topic_entries, expected_epoch, log)
         if getattr(args, "continuous", False):
-            # Backfill mode: one shared budget deadline; refresh the
-            # claimable-topic list each round so a shard that finishes
-            # small topics picks up the next distinct topic instead of
-            # idling while other shards hold the big ones. Topic list
-            # is rotated by shard so 5 parallel shards prefer 5
-            # different starting topics; the claim CAS still makes
-            # same-topic double-copy impossible. Stop when: deadline,
-            # no claimable topics, or a full round processed nothing
-            # (all claimed by others / parked) -- never spin.
-            deadline = time.time() + args.budget_minutes * 60
-            shard_i = int(args.shard)
-            worst, round_no, waits = 0, 0, 0
-            while time.time() < deadline:
-                round_no += 1
-                entries = [t for t in ledger.pending_topics(limit=50)
-                           if t]
-                if not entries:
-                    log("continuous_stop", reason="no_claimable_topics",
-                        rounds=round_no)
-                    break
-                rot = shard_i % len(entries)
-                entries = entries[rot:] + entries[:rot]
-                # Keep transport allowlist in sync with ledger-verified
-                # allowed+mapped topics (refreshed rounds may surface
-                # topics not in the initial snapshot).
-                if getattr(transport, "allowed_topics", None) is not None:
-                    for t in entries:
-                        if t.get("allowed") and t.get("dest_topic_id"):
-                            transport.allowed_topics[t["topic_root"]] = \
-                                t["dest_topic_id"]
-                stats = {}
-                code = _execute_connected(
-                    args, ledger, transport, entries, expected_epoch,
-                    prefetch_depth=prefetch_depth,
-                    slot_recovery_bypass=slot_bypass,
-                    deadline=deadline, stats=stats)
-                worst = max(worst, code)
-                log("continuous_round", round=round_no,
-                    processed=stats.get("processed", 0),
-                    topics_claimed=stats.get("topics_claimed", 0),
-                    exit_code=code,
-                    minutes_left=round((deadline - time.time()) / 60, 1))
-                if code >= 3:
-                    log("continuous_stop", reason="alarm_exit",
-                        rounds=round_no)
-                    break
-                if not stats.get("processed"):
-                    # All topics leased by other shards or in park
-                    # backoff: wait and re-query instead of wasting
-                    # the rest of this shard's budget (max 3 waits).
-                    if waits < 3 and deadline - time.time() > 900:
-                        waits += 1
-                        log("continuous_wait", waits=waits,
-                            reason="all_claimed_or_parked")
-                        time.sleep(min(600, deadline - time.time() - 60))
-                        continue
-                    log("continuous_stop",
-                        reason="round_no_progress_all_claimed_or_parked",
-                        rounds=round_no)
-                    break
-            return worst
+            return run_continuous(
+                args, ledger, transport, expected_epoch,
+                prefetch_depth=prefetch_depth,
+                slot_bypass=slot_bypass)
         return _execute_connected(args, ledger, transport,
                                   topic_entries, expected_epoch,
                                   prefetch_depth=prefetch_depth,
@@ -1055,10 +1182,15 @@ def _execute_connected(args, ledger, transport, topic_entries,
         try:
             processed = 0
             last_window_head = None
+            cap_boost = 0  # album larger than the window: expand cap
             while not stopping["flag"] and not hb.lost \
                     and time.time() < deadline:
-                cap = (min(remaining - processed, 500)
-                       if remaining is not None else 500)
+                window_cap = min(500, (CONTINUOUS_WINDOW
+                                       if getattr(args, "continuous",
+                                                  False)
+                                       else 500) + cap_boost)
+                cap = (min(remaining - processed, window_cap)
+                       if remaining is not None else window_cap)
                 if cap <= 0:
                     break
                 fetch_limit = min(500, cap + ALBUM_LOOKAHEAD)
@@ -1091,27 +1223,19 @@ def _execute_connected(args, ledger, transport, topic_entries,
                         topic_root=topic_root,
                         detail="ledger lacks register_expected_ids; "
                                "compare+park still enforced")
-                fetched, missing_ids, wrong_ids = [], [], []
                 try:
-                    for i in range(0, len(window_ids), args.batch_size):
-                        part = window_ids[i:i + args.batch_size]
-                        detailed = getattr(
-                            transport,
-                            "fetch_source_messages_detailed", None)
-                        if callable(detailed):
-                            got = detailed(topic_root, part)
-                            fetched += got.get("messages") or []
-                            missing_ids += got.get("missing") or []
-                            wrong_ids += got.get("wrong_topic") or []
-                        else:
-                            fetched += transport.fetch_source_messages(
-                                topic_root, part)
+                    fetched, missing_ids, wrong_ids = fetch_window(
+                        transport, topic_root, window_ids,
+                        args.batch_size, deadline,
+                        pace=(FETCH_PACE_SECONDS
+                              if getattr(args, "continuous", False)
+                              else 0.0))
                 except FloodWaitError as exc:
-                    # Fetch flood (live 2026-12-29: 30s, crashed 3
-                    # shards + quarantined topics): park head with
-                    # flood-length backoff, rotate to next topic.
-                    # No send happened in this window; flush is
-                    # confirmed, never quarantine for a flood.
+                    # Fetch flood beyond the in-place sleep cap /
+                    # deadline (fetch_window already slept+retried):
+                    # park head with flood-length backoff, rotate to
+                    # next topic. No send happened in this window;
+                    # flush is confirmed, never quarantine for a flood.
                     flush_confirmed = True
                     reason = f"flood_wait_fetch: {exc.seconds}s"
                     retry_after = time.time() + float(exc.seconds) + 120
@@ -1269,6 +1393,24 @@ def _execute_connected(args, ledger, transport, topic_entries,
                     if defer_reason == "album_may_continue_past_window" \
                             and window_processed > 0:
                         continue  # re-read: album head is now first
+                    if (not prefix and window_processed == 0
+                            and remaining is None and cap < 500):
+                        # Album fills the whole (continuous 50-id)
+                        # window: expand the cap and re-read, else
+                        # a >50-item album would defer forever.
+                        # Pilot caps (remaining set) still defer.
+                        cap_boost = min(500, max(cap * 2,
+                                                 ALBUM_MAX_ITEMS + 1)) \
+                            - (CONTINUOUS_WINDOW
+                               if getattr(args, "continuous", False)
+                               else 500)
+                        last_window_head = None
+                        log("album_window_expand", topic_root=topic_root,
+                            album_start=deferred_album, new_cap=cap_boost
+                            + (CONTINUOUS_WINDOW
+                               if getattr(args, "continuous", False)
+                               else 500))
+                        continue
                     break  # pilot/cap boundary: stop topic this run
                 if len(window_ids) < fetch_limit:
                     break  # no more pending known for this topic

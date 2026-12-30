@@ -40,9 +40,17 @@ class LedgerAdapter:
     def __getattr__(self, name):
         return getattr(self.inner, name)
 
-    def pending_topics(self, limit=20):
+    def pending_topics(self, limit=20, only_unsettled=False):
         t = self.inner.topic(TOPIC)
-        return [t] if t else []
+        if not t:
+            return []
+        if only_unsettled and not self.pending_uploads(TOPIC, 1):
+            return []
+        return [t]
+
+    def unsettled_wait_hint(self, now=None):
+        rows = self.pending_uploads(TOPIC, 500)
+        return (1 if rows else 0, None)
 
     def pending_uploads(self, topic_root, limit=500):
         rows = [r for r in self.inner.uploads_light(topic_root)
@@ -283,6 +291,24 @@ class SeamTest(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertEqual(transport.album_calls, [])
         self.assertIn("album_too_large", out)
+
+    def test_continuous_album_larger_than_window_expands(self):
+        # 60-item album vs CONTINUOUS_WINDOW=50: must expand the
+        # cap and send whole, never defer forever / split.
+        from unittest import mock
+        ids = list(range(10, 70))
+        msgs = [msg(i, grouped=777) for i in ids] + [msg(70)]
+        self.seed_pending(ids + [70])
+        transport = Transport(msgs)
+        with mock.patch.object(cli, "FETCH_PACE_SECONDS", 0.0):
+            code, out = self.run_execute(
+                transport, "--continuous", "--batch-size", "25",
+                "--budget-minutes", "5", "--lease-minutes", "10")
+        self.assertEqual(code, 0, out)
+        self.assertIn('"event": "album_window_expand"', out)
+        self.assertEqual(transport.album_calls, [tuple(ids)])
+        self.assertEqual(transport.sends, [70])
+        self.assertEqual(self.inner.manifest_unsettled(TOPIC), [])
 
     def test_album_chunks_unit(self):
         msgs = [msg(10), msg(11, grouped=5), msg(12, grouped=5),

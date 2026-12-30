@@ -2178,15 +2178,40 @@ class TursoLedger:
         return r.rows_written == 1
 
     # -- pending work discovery --------------------------------------------------
-    def pending_topics(self, limit, now=None):
+    def pending_topics(self, limit, now=None, only_unsettled=False):
         """Claimable topics with work left, oldest cursor first.
         Allowed, not quarantined, lease free, park backoff elapsed,
         and (cursor below top_msg, top unknown, or an unsettled upload
-        / manifest hole exists -- the hole-below-cursor case)."""
+        / manifest hole exists -- the hole-below-cursor case).
+
+        only_unsettled=True (continuous backfill): additionally
+        require an EXISTS unsettled upload (pending/failed/intent/
+        sent_unverified/parked). Live 2026-12-30: pending lived in
+        only 10 topics but the cursor<top_msg clause returned ~40
+        empty topics first, so every round churned claims on topics
+        with nothing to copy. Default behaviour is unchanged for
+        other callers (discovery-adjacent waves still see
+        cursor-behind topics whose rows discovery has not created).
+        """
+        if not isinstance(only_unsettled, bool):
+            raise ValueError("only_unsettled must be bool")
         limit = _limit(limit)
         if limit is None or limit > 500:
             raise ValueError("pending_topics limit must be in 1..500")
         now = time.time() if now is None else _finite("now", now)
+        unsettled = ("EXISTS (SELECT 1 FROM uploads u "
+                     "WHERE u.topic_root=t.old_root AND u.status IN "
+                     "('intent', 'sent_unverified', 'parked', "
+                     "'pending', 'failed'))")
+        work = (unsettled if only_unsettled else
+                "(t.top_msg IS NULL OR COALESCE(t.cursor, 0) < t.top_msg "
+                f"OR {unsettled} "
+                "OR EXISTS (SELECT 1 FROM source_manifest m "
+                "WHERE m.topic_root=t.old_root AND NOT EXISTS "
+                "(SELECT 1 FROM uploads u2 "
+                "WHERE u2.topic_root=m.topic_root "
+                "AND u2.old_msg_id=m.old_msg_id "
+                "AND u2.status IN ('done', 'dead', 'skipped'))))")
         return self.client.execute(
             f"SELECT {_TOPIC_COLS} FROM topics t "
             "WHERE " + allowed_sql("t.")
@@ -2194,17 +2219,33 @@ class TursoLedger:
             "AND COALESCE(t.status, 'open') != 'quarantined' "
             "AND (t.lease_expires_at IS NULL OR t.lease_expires_at <= ?) "
             "AND (t.retry_after IS NULL OR t.retry_after <= ?) "
-            "AND (t.top_msg IS NULL OR COALESCE(t.cursor, 0) < t.top_msg "
-            "OR EXISTS (SELECT 1 FROM uploads u "
-            "WHERE u.topic_root=t.old_root AND u.status IN "
-            "('intent', 'sent_unverified', 'parked', 'pending', 'failed')) "
-            "OR EXISTS (SELECT 1 FROM source_manifest m "
-            "WHERE m.topic_root=t.old_root AND NOT EXISTS "
-            "(SELECT 1 FROM uploads u2 WHERE u2.topic_root=m.topic_root "
-            "AND u2.old_msg_id=m.old_msg_id "
-            "AND u2.status IN ('done', 'dead', 'skipped')))) "
+            f"AND {work} "
             "ORDER BY COALESCE(t.cursor, 0), t.old_root LIMIT ?",
             (now, now, limit)).rows
+
+    def unsettled_wait_hint(self, now=None):
+        """(unsettled_topics, nearest_retry_after) over allowed,
+        mapped, non-quarantined topics with unsettled uploads --
+        regardless of lease/backoff. Continuous backfill uses this
+        to tell 'no work at all' (stop) from 'work exists but every
+        topic is leased or in park backoff' (wait until the nearest
+        retry_after, capped, instead of exiting with budget left).
+        nearest_retry_after is the smallest future topic retry_after
+        among those topics, or None."""
+        now = time.time() if now is None else _finite("now", now)
+        row = self._one(
+            "SELECT COUNT(DISTINCT t.old_root) AS topics, "
+            "MIN(CASE WHEN t.retry_after > ? THEN t.retry_after END) "
+            "AS nearest_retry FROM topics t "
+            "JOIN uploads u ON u.topic_root=t.old_root "
+            "WHERE " + allowed_sql("t.")
+            + " AND t.new_topic_id IS NOT NULL "
+            "AND COALESCE(t.status, 'open') != 'quarantined' "
+            "AND u.status IN ('intent', 'sent_unverified', 'parked', "
+            "'pending', 'failed')", (now,))
+        if not row:
+            return (0, None)
+        return (int(row["topics"] or 0), row["nearest_retry"])
 
     def pending_uploads(self, topic_root, limit):
         """Unsettled uploads in a topic (incl. legacy pending/failed),

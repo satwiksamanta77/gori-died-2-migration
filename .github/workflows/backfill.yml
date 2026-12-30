@@ -26,10 +26,18 @@
 #   pending=0 (disables itself), parked-only (stays enabled,
 #   recovery schedule restarts), or 2 no-progress checks (alarm,
 #   disables). Cooldown 120 s before dispatching the next run.
-# - Schedule every 6 h is RECOVERY ONLY: preflight exits go=false
-#   unless chain_state.enabled=1 and actionable pending > 0, so
-#   after completion/manual stop these ticks do nothing. It also
-#   recovers a chain dispatch that failed after the CAS.
+# - Schedule every 30 min is RECOVERY ONLY: preflight exits
+#   go=false unless chain_state.enabled=1 and actionable pending
+#   > 0, so after completion/manual stop these ticks do nothing.
+#   It recovers a chain dispatch that failed after the CAS AND a
+#   generation whose run was cancelled before its chain job
+#   (2026-12-30 gen3): if the generation is already claimed but
+#   the GitHub API shows no other backfill run in_progress/queued,
+#   preflight CAS-bumps + claims a fresh generation (actions:read
+#   + GH_TOKEN on the preflight job; API unknown = no reclaim).
+# - Fetch discipline: --batch-size 25 and a 50-id continuous
+#   window with paced batches + in-place flood sleep-retry in
+#   cli.py (500-id/batch-100 windows flooded every shard head).
 # - Manual doors (workflow_dispatch mode):
 #     run     = start now (preflight still requires enabled=1;
 #               use enable first if disabled)
@@ -61,7 +69,7 @@ on:
         required: false
   schedule:
     # Recovery tick only (preflight-gated by chain_state.enabled).
-    - cron: "17 */6 * * *"
+    - cron: "17,47 * * * *"
 
 permissions:
   contents: read
@@ -71,6 +79,9 @@ jobs:
     name: chain preflight
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     concurrency:
       group: gori2-chain-preflight
       cancel-in-progress: false
@@ -101,9 +112,10 @@ jobs:
         env:
           TURSO_URL: ${{ secrets.TURSO_URL }}
           TURSO_DB_TOKEN: ${{ secrets.TURSO_DB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for _n in TURSO_URL TURSO_DB_TOKEN; do
+          for _n in TURSO_URL TURSO_DB_TOKEN GH_TOKEN; do
             _v="${!_n:-}"
             while IFS= read -r _line; do
               [ -n "$_line" ] && echo "::add-mask::$_line"
@@ -192,7 +204,8 @@ jobs:
           set +e
           PYTHONPATH=src python -m gori_deploy.cli \
             --shard "${{ matrix.shard }}" --execute --continuous \
-            --pilot 0 --budget-minutes 330 --lease-minutes 345
+            --pilot 0 --budget-minutes 330 --lease-minutes 345 \
+            --batch-size 25
           code=$?
           set -e
           if [ "$code" = "2" ]; then
